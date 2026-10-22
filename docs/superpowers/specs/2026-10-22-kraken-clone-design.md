@@ -45,8 +45,8 @@ Dos capas con una interfaz estrecha de comandos Tauri (JSON):
 
 ## Flujo de datos
 - `git log --all --topo-order -z` con campos separados por `\x1f` (sha, padres, autor, email, fecha, refs, asunto).
-- Rust lee el stdout en streaming y emite páginas de ~500 commits (evento Tauri `graph:page`). La primera página se pinta de inmediato.
-- El layout es incremental: el estado de carriles pasa de una página a la siguiente sin recalcular.
+- Rust mantiene una sesión con el proceso `git log` abierto y el estado de carriles. El frontend pide páginas de 500 commits con `get_graph(offset, limit)`, así que la primera página se pinta de inmediato y no hace falta un canal de eventos.
+- El layout es incremental: el estado de carriles pasa de una página a la siguiente sin recalcular. Soltar la sesión (cambiar de repo u `offset 0`) mata el proceso.
 
 ## Algoritmo de carriles
 Se mantiene una lista de carriles activos; cada uno espera un sha (el padre pendiente). Para cada commit en orden topológico:
