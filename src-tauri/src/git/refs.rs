@@ -39,7 +39,8 @@ pub fn parse_refs(output: &str) -> Vec<RefInfo> {
             let (kind, name) = if let Some(n) = refname.strip_prefix("refs/heads/") {
                 (RefKind::Local, n)
             } else if let Some(n) = refname.strip_prefix("refs/remotes/") {
-                if n.ends_with("/HEAD") {
+                // Only the remote's symbolic head (`<remote>/HEAD`, two segments).
+                if n.split('/').count() == 2 && n.ends_with("/HEAD") {
                     return None;
                 }
                 (RefKind::Remote, n)
@@ -48,6 +49,7 @@ pub fn parse_refs(output: &str) -> Vec<RefInfo> {
             } else {
                 return None;
             };
+            // Only one tag level is peeled by `%(*objectname)`.
             let sha = if deref.is_empty() { obj } else { deref };
             Some(RefInfo {
                 name: name.to_string(),
@@ -81,7 +83,8 @@ pub fn head_state(repo: &Path) -> Result<HeadState, AppError> {
                 let s = s.trim();
                 Ok(if s.is_empty() { None } else { Some(s.to_string()) })
             }
-            Err(AppError::GitFailed { .. }) => Ok(None),
+            // With `-q`, detached/unborn HEAD exit 1 with empty stderr; real failures print `fatal: ...`.
+            Err(AppError::GitFailed { stderr }) if stderr.trim().is_empty() => Ok(None),
             Err(e) => Err(e),
         }
     };
@@ -137,6 +140,25 @@ mod tests {
         let refs = parse_refs(&out);
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].name, "origin/main");
+    }
+
+    #[test]
+    fn remote_head_only_two_segments_skipped() {
+        let out = [
+            line("refs/remotes/origin/HEAD", "bbb", "", " "),
+            line("refs/remotes/origin/foo/HEAD", "ccc", "", " "),
+        ]
+        .concat();
+        let refs = parse_refs(&out);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].name, "origin/foo/HEAD");
+    }
+
+    #[test]
+    fn remote_with_folders() {
+        let refs = parse_refs(&line("refs/remotes/origin/alw/x", "bbb", "", " "));
+        assert_eq!(refs[0].name, "origin/alw/x");
+        assert_eq!(refs[0].kind, RefKind::Remote);
     }
 
     #[test]

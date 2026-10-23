@@ -3,6 +3,7 @@ mod common;
 use common::TempRepo;
 use kraken_lib::error::AppError;
 use kraken_lib::git::log::{LOG_ARGS, LogReader};
+use kraken_lib::git::refs::{head_state, list_refs, RefKind};
 use kraken_lib::git::{ensure_repo, run_git, spawn_git};
 
 #[test]
@@ -64,8 +65,6 @@ fn log_parses_unicode_and_quotes_subject_intact() {
     assert_eq!(c.date, "2020-01-01T00:00:00+00:00");
 }
 
-use kraken_lib::git::refs::{head_state, list_refs, RefKind};
-
 #[test]
 fn list_refs_branch_lightweight_and_annotated_tag() {
     let mut repo = TempRepo::new();
@@ -110,4 +109,10 @@ fn detached_head_has_no_branch() {
     let h = head_state(repo.path()).unwrap();
     assert_eq!(h.branch, None);
     assert_eq!(h.sha.as_deref(), Some(sha.as_str()));
+}
+
+#[test]
+fn head_state_propagates_real_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(head_state(dir.path()).is_err());
 }
