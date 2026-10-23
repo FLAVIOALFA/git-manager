@@ -1,0 +1,97 @@
+:root {
+  --bg: #0f1115;
+  --bg-panel: #161a21;
+  --bg-hover: #1f2430;
+  --border: #262c38;
+  --text: #d6dbe4;
+  --text-dim: #8a93a5;
+  --accent: #4aa3ff;
+  --ok: #3ddc84;
+  --danger: #ff6b6b;
+  color-scheme: dark;
+  font-family: Inter, "Segoe UI", system-ui, sans-serif;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--bg);
+}
+
+* { box-sizing: border-box; }
+html, body, #root { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--text); }
+
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+.layout { display: flex; height: 100%; }
+.main-area { flex: 1; padding: 16px; overflow: auto; }
+
+.sidebar {
+  width: 260px;
+  flex-shrink: 0;
+  overflow-y: auto;
+  background: var(--bg-panel);
+  border-right: 1px solid var(--border);
+}
+.sidebar-search {
+  width: calc(100% - 16px);
+  margin: 8px;
+  padding: 6px 8px;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+.section-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--text-dim);
+}
+.count {
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: var(--bg-hover);
+}
+.ref-list { list-style: none; margin: 0; padding: 0; }
+.ref-item, .ref-folder {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding-top: 3px;
+  padding-bottom: 3px;
+  text-align: left;
+}
+.ref-item:hover, .ref-folder:hover, .recent button:hover { background: var(--bg-hover); }
+.ref-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ref-item.head { font-weight: 600; }
+.head-mark { margin-left: auto; margin-right: 8px; color: var(--ok); }
+.caret { width: 10px; color: var(--text-dim); }
+
+.welcome {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding-top: 15vh;
+}
+.primary {
+  padding: 8px 18px;
+  color: #fff;
+  background: var(--accent);
+  border-radius: 6px;
+}
+.recent { list-style: none; padding: 0; margin: 0; }
+.recent button { padding: 4px 10px; color: var(--text-dim); }
+.error { color: var(--danger); }

@@ -1,15 +1,33 @@
 import { render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn(async () => "git version 2.37.1"),
+vi.mock("./api/git", () => ({
+  listRecentRepos: vi.fn(async () => ["/home/me/proj"]),
+  pickFolder: vi.fn(),
+  describeError: vi.fn(String),
+  openRepo: vi.fn(),
+  getRefs: vi.fn(),
+  getGraph: vi.fn(),
 }));
 
 import App from "./App";
+import { useRepoStore } from "./store/useRepoStore";
 
 describe("App", () => {
-  it("shows the git version returned by the git_version command", async () => {
+  beforeEach(() => useRepoStore.getState().reset());
+
+  it("shows the welcome screen with recent repos when no repo is open", async () => {
     render(<App />);
-    expect(await screen.findByText(/git version 2\.37\.1/)).toBeInTheDocument();
+    expect(screen.getByText("Abrir repositorio")).toBeInTheDocument();
+    expect(await screen.findByText("/home/me/proj")).toBeInTheDocument();
+  });
+
+  it("shows the sidebar layout once a repo is open", () => {
+    useRepoStore.setState({
+      repo: { path: "/r", name: "proj", head: { branch: "main", sha: "a" } },
+    });
+    render(<App />);
+    expect(screen.getByText("proj")).toBeInTheDocument();
+    expect(screen.getByText("LOCAL")).toBeInTheDocument();
   });
 });

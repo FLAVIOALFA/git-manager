@@ -1,21 +1,23 @@
-import { useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import Sidebar from "./components/Sidebar/Sidebar";
+import Welcome from "./components/Welcome";
+import { useRepoStore } from "./store/useRepoStore";
 
 function App() {
-  const [version, setVersion] = useState("");
-  const [error, setError] = useState("");
+  const repo = useRepoStore((s) => s.repo);
+  const rows = useRepoStore((s) => s.rows.length);
+  const error = useRepoStore((s) => s.error);
 
-  useEffect(() => {
-    invoke<string>("git_version")
-      .then(setVersion)
-      .catch((e) => setError(String(e)));
-  }, []);
+  if (!repo) return <Welcome />;
 
   return (
-    <main className="container">
-      <h1>Kraken Clone</h1>
-      {error ? <p role="alert">{error}</p> : <p>{version}</p>}
-    </main>
+    <div className="layout">
+      <Sidebar />
+      <main className="main-area">
+        <h2>{repo.name}</h2>
+        <p>{rows} commits cargados</p>
+        {error && <p role="alert" className="error">{error}</p>}
+      </main>
+    </div>
   );
 }
 
