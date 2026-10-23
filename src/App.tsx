@@ -1,3 +1,4 @@
+import CommitDetail from "./components/Detail/CommitDetail";
 import CommitGraph from "./components/Graph/CommitGraph";
 import Sidebar from "./components/Sidebar/Sidebar";
 import Welcome from "./components/Welcome";
@@ -17,7 +18,7 @@ function App() {
         {error && <p role="alert" className="error">{error}</p>}
         <CommitGraph />
       </main>
-      {/* TODO(Task 11): commit detail panel goes here. */}
+      <CommitDetail />
     </div>
   );
 }

@@ -125,3 +125,39 @@ button {
 .recent { list-style: none; padding: 0; margin: 0; }
 .recent button { padding: 4px 10px; color: var(--text-dim); }
 .error { color: var(--danger); }
+
+/* Detail panel */
+.detail-panel {
+  width: 420px; flex: none; overflow-y: auto; padding: 12px;
+  border-left: 1px solid var(--border); background: var(--bg-panel);
+}
+.detail-panel.empty { color: var(--text-dim); display: flex; align-items: center; justify-content: center; }
+.dim { color: var(--text-dim); }
+.commit-subject { margin: 0 0 8px; font-size: 14px; word-break: break-word; }
+.commit-body { white-space: pre-wrap; word-break: break-word; margin-bottom: 10px; color: var(--text-dim); }
+.commit-author { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.commit-sha, .commit-parents { margin-bottom: 6px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.copy-btn, .link-btn { color: var(--accent); padding: 0 4px; }
+.files-title { margin: 12px 0 6px; }
+.file-list { list-style: none; margin: 0; padding: 0; }
+.file-row { display: flex; align-items: center; gap: 6px; width: 100%; padding: 3px 4px; text-align: left; }
+.file-row:hover { background: var(--bg-hover); }
+.file-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-status { width: 16px; text-align: center; font-weight: 700; border-radius: 3px; }
+.status-A { color: var(--ok); }
+.status-M { color: #e5c07b; }
+.status-D { color: var(--danger); }
+.status-R { color: var(--accent); }
+.count-add { color: var(--ok); }
+.count-del { color: var(--danger); }
+.file-counts { flex: none; color: var(--text-dim); }
+.file-diff { margin: 2px 0 8px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); }
+.diff-view { overflow-x: auto; }
+.diff-lines { width: max-content; min-width: 100%; font-family: Consolas, "Courier New", monospace; font-size: 12px; }
+.diff-line { white-space: pre; padding: 0 6px; }
+.diff-add { background: rgba(61, 220, 132, 0.15); color: var(--ok); }
+.diff-del { background: rgba(255, 107, 107, 0.15); color: var(--danger); }
+.diff-hunk { color: var(--accent); background: rgba(74, 163, 255, 0.1); }
+.diff-meta { color: var(--text-dim); }
+.diff-empty { padding: 8px; color: var(--text-dim); }
+.diff-more { margin: 6px; color: var(--accent); }
