@@ -258,3 +258,46 @@ fn put_after_switching_repo_is_dropped() {
     assert!(rejected.is_some());
     assert!(lock(&active).as_ref().unwrap().graph.is_none());
 }
+
+#[test]
+fn detached_head_gets_a_head_pill_on_its_row_only_in_the_graph() {
+    let mut repo = TempRepo::new();
+    repo.git(&["checkout", "-q", "-b", "main"]);
+    let a = repo.commit("a");
+    repo.commit("b");
+    repo.git(&["checkout", "-q", "--detach", &a]);
+    let active = active_for(&repo);
+    let page = graph_page_impl(&active, 0, 10).unwrap();
+    let row = page.rows.iter().find(|r| r.commit.sha == a).unwrap();
+    let head = row.refs.iter().find(|r| r.name == "HEAD").expect("HEAD pill");
+    assert!(head.is_head);
+    assert_eq!(head.sha, a);
+    // the sidebar list is unchanged
+    assert!(list_refs(repo.path()).unwrap().iter().all(|r| r.name != "HEAD"));
+}
+
+#[test]
+fn branch_checkout_and_empty_repo_get_no_head_pill() {
+    let mut repo = TempRepo::new();
+    repo.git(&["checkout", "-q", "-b", "main"]);
+    let active = active_for(&repo);
+    // no commits yet
+    let _ = graph_page_impl(&active, 0, 10);
+    repo.commit("a");
+    let page = graph_page_impl(&active, 0, 10).unwrap();
+    assert!(page.rows.iter().all(|r| r.refs.iter().all(|x| x.name != "HEAD")));
+    assert!(page.rows[0].refs.iter().any(|x| x.name == "main" && x.is_head));
+}
+
+#[test]
+fn head_state_command_helper_reports_branch_and_detached() {
+    use kraken_lib::git::refs::head_state;
+    let mut repo = TempRepo::new();
+    repo.git(&["checkout", "-q", "-b", "main"]);
+    let a = repo.commit("a");
+    assert_eq!(head_state(repo.path()).unwrap().branch.as_deref(), Some("main"));
+    repo.git(&["checkout", "-q", "--detach", &a]);
+    let h = head_state(repo.path()).unwrap();
+    assert_eq!(h.branch, None);
+    assert_eq!(h.sha.as_deref(), Some(a.as_str()));
+}

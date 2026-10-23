@@ -85,3 +85,78 @@ fn log_show_signature_in_config_does_not_pollute_records() {
     let out = kraken_lib::git::run_git(repo.path(), &["log", "--format=%H"]).unwrap();
     assert_eq!(out.trim(), sha);
 }
+
+fn canon(p: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(p).unwrap()
+}
+
+#[test]
+fn opening_a_subfolder_resolves_the_repo_root_and_diffs_work() {
+    use kraken_lib::git::show::{commit_detail, file_diff};
+    let mut repo = TempRepo::new_in(&["proj"]);
+    std::fs::create_dir(repo.path().join("src")).unwrap();
+    std::fs::write(repo.path().join("src").join("a.txt"), "hello\n").unwrap();
+    repo.git(&["add", "."]);
+    repo.git(&["-c", "commit.gpgsign=false", "commit", "-q", "-m", "sub"]);
+    let sha = repo.git(&["rev-parse", "HEAD"]);
+    let _ = &mut repo;
+
+    let data = tempfile::tempdir().unwrap();
+    let mut recent = RecentRepos::load(data.path());
+    let mut active: Option<ActiveRepo> = None;
+    let sub = repo.path().join("src");
+    let info = open_repo_impl(&mut active, &mut recent, sub.to_str().unwrap()).unwrap();
+    assert_eq!(canon(std::path::Path::new(&info.path)), canon(repo.path()));
+    assert_eq!(info.name, "proj");
+    let root = active.as_ref().unwrap().path.clone();
+    assert_eq!(canon(&root), canon(repo.path()));
+
+    let detail = commit_detail(&root, &sha).unwrap();
+    assert_eq!(detail.files[0].path, "src/a.txt");
+    let d = file_diff(&root, &sha, "src/a.txt").unwrap();
+    assert!(d.text.contains("+hello"), "{}", d.text);
+
+    // opening via the root afterwards yields ONE recents entry
+    open_repo_impl(&mut active, &mut recent, repo.path().to_str().unwrap()).unwrap();
+    assert_eq!(recent.list().len(), 1, "{:?}", recent.list());
+}
+
+#[test]
+fn opening_a_bare_repo_falls_back_to_the_given_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = std::process::Command::new("git")
+        .args(["init", "-q", "--bare"])
+        .arg(dir.path())
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let data = tempfile::tempdir().unwrap();
+    let mut recent = RecentRepos::load(data.path());
+    let mut active: Option<ActiveRepo> = None;
+    let info = open_repo_impl(&mut active, &mut recent, dir.path().to_str().unwrap()).unwrap();
+    assert_eq!(info.path, dir.path().to_str().unwrap());
+}
+
+#[test]
+fn older_open_finishing_after_a_newer_one_does_not_overwrite_active() {
+    use kraken_lib::commands::{validate_repo, commit_open_if_latest};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let a = TempRepo::new();
+    let b = TempRepo::new();
+    let data = tempfile::tempdir().unwrap();
+    let mut recent = RecentRepos::load(data.path());
+    let mut active: Option<ActiveRepo> = None;
+    let counter = AtomicU64::new(0);
+    let t_a = counter.fetch_add(1, Ordering::SeqCst) + 1; // open A starts first
+    let t_b = counter.fetch_add(1, Ordering::SeqCst) + 1; // open B starts second
+    let info_a = validate_repo(a.path().to_str().unwrap()).unwrap();
+    let info_b = validate_repo(b.path().to_str().unwrap()).unwrap();
+    // B finishes first, then A finishes late
+    let (committed_b, _old) = commit_open_if_latest(&counter, t_b, &mut active, &mut recent, &info_b);
+    assert!(committed_b);
+    let (committed_a, old) = commit_open_if_latest(&counter, t_a, &mut active, &mut recent, &info_a);
+    assert!(!committed_a);
+    assert!(old.is_none());
+    assert_eq!(active.as_ref().unwrap().path, std::path::PathBuf::from(&info_b.path));
+    assert_eq!(recent.list().len(), 1);
+}

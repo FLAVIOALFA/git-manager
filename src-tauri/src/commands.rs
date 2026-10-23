@@ -1,12 +1,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 use tauri::{Manager, State};
 
 use crate::error::AppError;
 use crate::git::ensure_repo;
-use crate::git::refs::{HeadState, RefInfo, head_state, list_refs};
+use crate::git::refs::{HeadState, RefInfo, RefKind, head_state, list_refs};
+use crate::git::run_git;
 use crate::git::show::{CommitDetail, FileDiff, commit_detail, file_diff};
 use crate::git::status::{WorkingStatus, working_tree_status};
 use crate::graph::session::{GraphPage, GraphSession};
@@ -24,6 +26,8 @@ pub struct ActiveRepo {
 pub struct AppState {
     pub repo: Mutex<Option<ActiveRepo>>,
     pub recent: Mutex<RecentRepos>,
+    /// Ticket counter for `open_repo`: only the open that STARTED last may commit.
+    pub open_ticket: AtomicU64,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -35,14 +39,28 @@ pub struct RepoInfo {
 
 /// Runs the git checks for `path` without touching any shared state.
 pub fn validate_repo(path: &str) -> Result<RepoInfo, AppError> {
-    let p = Path::new(path);
-    ensure_repo(p)?;
-    let head = head_state(p)?;
-    let name = p
+    let given = Path::new(path);
+    ensure_repo(given)?;
+    // Diff pathspecs are root-relative, so the repo must be addressed by its top level even
+    // when the user picked a subfolder. Bare repos have none: fall back to the given path.
+    let root = toplevel(given).unwrap_or_else(|| given.to_path_buf());
+    let head = head_state(&root)?;
+    let name = root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string());
-    Ok(RepoInfo { path: path.to_string(), name, head })
+        .unwrap_or_else(|| root.to_string_lossy().into_owned());
+    Ok(RepoInfo { path: root.to_string_lossy().into_owned(), name, head })
+}
+
+/// `git rev-parse --show-toplevel` as a platform path (git prints forward slashes on Windows).
+fn toplevel(p: &Path) -> Option<PathBuf> {
+    let out = run_git(p, &["rev-parse", "--show-toplevel"]).ok()?;
+    let line = out.trim_end_matches(['\r', '\n']);
+    if line.is_empty() {
+        return None;
+    }
+    // Re-collecting components turns `/` into the native separator on Windows.
+    Some(Path::new(line).components().collect())
 }
 
 /// Replaces the active repo and records it in the recents (no git involved).
@@ -64,6 +82,24 @@ pub fn commit_open(
     recent.add(&info.path);
     let _ = recent.save(); // best effort: a failed write must not block opening
     old
+}
+
+/// Like `commit_open`, but only if `ticket` is still the latest open ticket (checked by the
+/// caller while holding the repo + recent locks). A superseded open commits nothing; the
+/// validated info is still returned to its caller, whose frontend epoch check discards it.
+/// Returns (committed, replaced repo to drop outside the locks).
+#[must_use]
+pub fn commit_open_if_latest(
+    counter: &AtomicU64,
+    ticket: u64,
+    active: &mut Option<ActiveRepo>,
+    recent: &mut RecentRepos,
+    info: &RepoInfo,
+) -> (bool, Option<ActiveRepo>) {
+    if counter.load(Ordering::SeqCst) != ticket {
+        return (false, None);
+    }
+    (true, commit_open(active, recent, info))
 }
 
 /// Validates `path`, then replaces the active repo and records it in the recents.
@@ -106,12 +142,13 @@ where
 
 #[tauri::command]
 pub async fn open_repo(state: State<'_, AppState>, path: String) -> Result<RepoInfo, AppError> {
+    let ticket = state.open_ticket.fetch_add(1, Ordering::SeqCst) + 1;
     // Git runs with no lock held; locks are taken only to publish the result.
     let info = blocking(move || validate_repo(&path)).await?;
-    let old = {
+    let (_committed, old) = {
         let mut active = state.repo.lock().map_err(lock_err)?;
         let mut recent = state.recent.lock().map_err(lock_err)?;
-        commit_open(&mut active, &mut recent, &info)
+        commit_open_if_latest(&state.open_ticket, ticket, &mut active, &mut recent, &info)
     };
     drop(old); // kills the old graph session's git child outside the lock
     Ok(info)
@@ -126,6 +163,12 @@ pub fn list_recent_repos(state: State<AppState>) -> Vec<String> {
 pub async fn get_status(state: State<'_, AppState>) -> Result<WorkingStatus, AppError> {
     let path = current_path(&state)?;
     blocking(move || working_tree_status(&path)).await
+}
+
+#[tauri::command]
+pub async fn get_head(state: State<'_, AppState>) -> Result<HeadState, AppError> {
+    let path = current_path(&state)?;
+    blocking(move || head_state(&path)).await
 }
 
 #[tauri::command]
@@ -191,6 +234,17 @@ pub fn graph_take(active: &mut Option<ActiveRepo>, offset: usize) -> Result<Grap
     }
 }
 
+/// Refs for the graph pills: the real refs plus a synthetic "HEAD" pill when detached.
+/// (Only the graph gets it; `get_refs`/the sidebar list stays unchanged.)
+pub fn graph_refs(path: &Path) -> Result<Vec<RefInfo>, AppError> {
+    let mut refs = list_refs(path)?;
+    let head = head_state(path)?;
+    if let (None, Some(sha)) = (head.branch, head.sha) {
+        refs.push(RefInfo { name: "HEAD".into(), kind: RefKind::Local, sha, is_head: true });
+    }
+    Ok(refs)
+}
+
 /// Step 2 (no lock held): git IO. Creates the session when none was handed over.
 pub fn graph_run(
     path: &Path,
@@ -199,7 +253,7 @@ pub fn graph_run(
 ) -> Result<(GraphPage, GraphSession), AppError> {
     let mut session = match session {
         Some(s) => s,
-        None => GraphSession::start(path, list_refs(path)?)?,
+        None => GraphSession::start(path, graph_refs(path)?)?,
     };
     let page = session.next_page(limit)?;
     Ok((page, session))
@@ -268,5 +322,7 @@ pub async fn get_graph(
 /// Builds the managed state, loading recents from the app data dir.
 pub fn build_state(app: &tauri::App) -> AppState {
     let dir = app.path().app_data_dir().unwrap_or_else(|_| PathBuf::from("."));
-    AppState { repo: Mutex::new(None), recent: Mutex::new(RecentRepos::load(&dir)) }
+    AppState { repo: Mutex::new(None), recent: Mutex::new(RecentRepos::load(&dir)),
+        open_ticket: AtomicU64::new(0),
+    }
 }

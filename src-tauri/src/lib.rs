@@ -28,6 +28,7 @@ pub fn run() {
             commands::list_recent_repos,
             commands::get_status,
             commands::get_refs,
+            commands::get_head,
             commands::get_graph,
             commands::get_commit,
             commands::get_diff
