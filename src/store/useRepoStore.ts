@@ -16,6 +16,8 @@ interface RepoState {
   scrollNonce: number;
   filter: string;
   error: string | null;
+  /** AppError code of the current error (e.g. GitNotFound), when known. */
+  errorCode: string | null;
   loading: boolean;
   nextOffset: number;
   /** Bumped on every openRepo; results from older epochs are discarded. */
@@ -27,6 +29,9 @@ interface RepoState {
   setFilter(q: string): void;
   jumpToRef(name: string): Promise<void>;
   reset(): void;
+  dismissError(): void;
+  /** Re-open the current repo (or just clear the error when none is open). */
+  retry(): Promise<void>;
 }
 
 const initial = {
@@ -39,8 +44,14 @@ const initial = {
   scrollNonce: 0,
   filter: "",
   error: null,
+  errorCode: null as string | null,
   loading: false,
   nextOffset: 0,
+};
+
+const codeOf = (e: unknown): string | null => {
+  const c = (e as { code?: unknown } | null)?.code;
+  return typeof c === "string" ? c : null;
 };
 
 /** The single in-flight page request, shared by concurrent loadMore callers. */
@@ -55,30 +66,45 @@ export const useRepoStore = create<RepoState>((set, get) => ({
     set((s) => ({ ...initial, epoch: s.epoch + 1 }));
   },
 
+  dismissError() {
+    set({ error: null, errorCode: null });
+  },
+
+  async retry() {
+    const repo = get().repo;
+    if (!repo) {
+      get().dismissError();
+      return;
+    }
+    await get().openRepo(repo.path);
+  },
+
   async openRepo(path) {
     const epoch = get().epoch + 1;
     inflight = null;
-    set({ epoch, loading: false, error: null });
+    set({ epoch, loading: false, error: null, errorCode: null });
     try {
       const repo = await api.openRepo(path);
       if (get().epoch !== epoch) return;
       set({ ...initial, repo, epoch });
     } catch (e) {
       if (get().epoch !== epoch) return;
-      set({ error: api.describeError(e) });
+      set({ error: api.describeError(e), errorCode: codeOf(e) });
       return;
     }
     let refsError: string | null = null;
+    let refsCode: string | null = null;
     try {
       const refs = await api.getRefs();
       if (get().epoch !== epoch) return;
       set({ refs });
     } catch (e) {
       if (get().epoch !== epoch) return;
-      refsError = api.describeError(e); // still try the graph; surfaced below
+      refsError = api.describeError(e);
+      refsCode = codeOf(e); // still try the graph; surfaced below
     }
     await get().loadMore();
-    if (refsError && get().epoch === epoch && !get().error) set({ error: refsError });
+    if (refsError && get().epoch === epoch && !get().error) set({ error: refsError, errorCode: refsCode });
   },
 
   loadMore() {
@@ -86,7 +112,7 @@ export const useRepoStore = create<RepoState>((set, get) => ({
     const s = get();
     if (!s.repo || s.done) return Promise.resolve();
     const epoch = s.epoch;
-    set({ loading: true, error: null });
+    set({ loading: true, error: null, errorCode: null });
 
     const run = async () => {
       let page: GraphPage;
@@ -105,10 +131,10 @@ export const useRepoStore = create<RepoState>((set, get) => ({
         try {
           page = await api.getGraph(0, PAGE_SIZE);
           if (get().epoch !== epoch) return;
-          set({ rows: page.rows, nextOffset: page.next_offset, done: page.done, error: null });
+          set({ rows: page.rows, nextOffset: page.next_offset, done: page.done, error: null, errorCode: null });
         } catch (e2) {
           if (get().epoch !== epoch) return;
-          set({ error: api.describeError(e2) });
+          set({ error: api.describeError(e2), errorCode: codeOf(e2) });
         }
       }
     };

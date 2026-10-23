@@ -161,3 +161,21 @@ button {
 .diff-meta { color: var(--text-dim); }
 .diff-empty { padding: 8px; color: var(--text-dim); }
 .diff-more { margin: 6px; color: var(--accent); }
+
+/* Header and errors */
+.app-header {
+  display: flex; align-items: center; gap: 12px; padding: 0 12px;
+  border-bottom: 1px solid var(--border); background: var(--bg-panel);
+}
+.app-header .repo-title { border-bottom: 0; padding: 8px 0; }
+.branch-label { color: var(--accent); font-weight: 600; }
+.wt-summary { color: var(--text-dim); }
+.wt-mod { color: #e5c07b; }
+.wt-add { color: var(--ok); }
+.wt-del { color: var(--danger); }
+.switch-repo { margin-left: auto; padding: 4px 10px; border: 1px solid var(--border); border-radius: 4px; }
+.switch-repo:hover { background: var(--bg-hover); }
+.error-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border: 1px solid var(--danger); border-radius: 4px; }
+.error-banner button { color: var(--danger); font-size: 16px; line-height: 1; }
+.error-screen { max-width: 520px; margin: 0 auto; padding-top: 12vh; display: flex; flex-direction: column; gap: 12px; }
+.error-screen .primary { align-self: flex-start; }

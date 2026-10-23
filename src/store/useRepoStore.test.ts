@@ -164,3 +164,14 @@ describe("useRepoStore fixes", () => {
     expect(s.scrollNonce).toBe(first + 1);
   });
 });
+
+describe("error codes", () => {
+  it("records the AppError code when opening fails", async () => {
+    m.openRepo.mockRejectedValue(Object.assign(new Error("GitNotFound"), { code: "GitNotFound", detail: { stderr: "no git" } }));
+    await useRepoStore.getState().openRepo("/r");
+    expect(useRepoStore.getState().errorCode).toBe("GitNotFound");
+    useRepoStore.getState().dismissError();
+    expect(useRepoStore.getState().error).toBeNull();
+    expect(useRepoStore.getState().errorCode).toBeNull();
+  });
+});
