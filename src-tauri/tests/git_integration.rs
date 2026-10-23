@@ -63,3 +63,51 @@ fn log_parses_unicode_and_quotes_subject_intact() {
     assert_eq!(c.author_email, "test@example.com");
     assert_eq!(c.date, "2020-01-01T00:00:00+00:00");
 }
+
+use kraken_lib::git::refs::{head_state, list_refs, RefKind};
+
+#[test]
+fn list_refs_branch_lightweight_and_annotated_tag() {
+    let mut repo = TempRepo::new();
+    let sha = repo.commit("first");
+    repo.git(&["branch", "-M", "main"]);
+    repo.git(&["tag", "light"]);
+    repo.git(&["tag", "-a", "annot", "-m", "annotated"]);
+    let mut refs = list_refs(repo.path()).unwrap();
+    refs.sort_by(|a, b| a.name.cmp(&b.name));
+    assert_eq!(refs.len(), 3, "{refs:?}");
+    assert!(refs.iter().all(|r| r.sha == sha), "{refs:?}");
+    let main = refs.iter().find(|r| r.name == "main").unwrap();
+    assert_eq!(main.kind, RefKind::Local);
+    assert!(main.is_head);
+    assert_eq!(refs.iter().find(|r| r.name == "light").unwrap().kind, RefKind::Tag);
+    assert_eq!(refs.iter().find(|r| r.name == "annot").unwrap().kind, RefKind::Tag);
+}
+
+#[test]
+fn empty_repo_has_no_refs_and_no_head_sha() {
+    let repo = TempRepo::new();
+    assert_eq!(list_refs(repo.path()).unwrap(), vec![]);
+    let h = head_state(repo.path()).unwrap();
+    assert_eq!(h.sha, None);
+}
+
+#[test]
+fn head_state_on_branch() {
+    let mut repo = TempRepo::new();
+    let sha = repo.commit("first");
+    repo.git(&["branch", "-M", "main"]);
+    let h = head_state(repo.path()).unwrap();
+    assert_eq!(h.branch.as_deref(), Some("main"));
+    assert_eq!(h.sha.as_deref(), Some(sha.as_str()));
+}
+
+#[test]
+fn detached_head_has_no_branch() {
+    let mut repo = TempRepo::new();
+    let sha = repo.commit("first");
+    repo.git(&["checkout", "-q", "--detach"]);
+    let h = head_state(repo.path()).unwrap();
+    assert_eq!(h.branch, None);
+    assert_eq!(h.sha.as_deref(), Some(sha.as_str()));
+}
