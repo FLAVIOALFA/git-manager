@@ -12,6 +12,8 @@ interface RepoState {
   selectedSha: string | null;
   /** Set by jumpToRef so the graph can scroll to the commit; independent of plain selection. */
   scrollToSha: string | null;
+  /** Incremented on every jumpToRef. Task 10: scroll to `scrollToSha` whenever `scrollNonce` changes. */
+  scrollNonce: number;
   filter: string;
   error: string | null;
   loading: boolean;
@@ -34,6 +36,7 @@ const initial = {
   done: false,
   selectedSha: null,
   scrollToSha: null,
+  scrollNonce: 0,
   filter: "",
   error: null,
   loading: false,
@@ -60,15 +63,22 @@ export const useRepoStore = create<RepoState>((set, get) => ({
       const repo = await api.openRepo(path);
       if (get().epoch !== epoch) return;
       set({ ...initial, repo, epoch });
-      const refs = await api.getRefs();
-      if (get().epoch !== epoch) return;
-      set({ refs });
     } catch (e) {
       if (get().epoch !== epoch) return;
       set({ error: api.describeError(e) });
       return;
     }
+    let refsError: string | null = null;
+    try {
+      const refs = await api.getRefs();
+      if (get().epoch !== epoch) return;
+      set({ refs });
+    } catch (e) {
+      if (get().epoch !== epoch) return;
+      refsError = api.describeError(e); // still try the graph; surfaced below
+    }
     await get().loadMore();
+    if (refsError && get().epoch === epoch && !get().error) set({ error: refsError });
   },
 
   loadMore() {
@@ -76,7 +86,7 @@ export const useRepoStore = create<RepoState>((set, get) => ({
     const s = get();
     if (!s.repo || s.done) return Promise.resolve();
     const epoch = s.epoch;
-    set({ loading: true });
+    set({ loading: true, error: null });
 
     const run = async () => {
       let page: GraphPage;
@@ -125,11 +135,15 @@ export const useRepoStore = create<RepoState>((set, get) => ({
     const ref = get().refs.find((r) => r.name === name);
     if (!ref) return;
     const loaded = () => get().rows.some((r) => r.commit.sha === ref.sha);
-    while (!loaded() && !get().done && !get().error) {
+    const epoch = get().epoch;
+    while (!loaded() && !get().done) {
       const before = get().rows.length;
       await get().loadMore();
-      if (get().rows.length === before && !get().done) break; // no progress (error/stale)
+      if (get().epoch !== epoch) return; // repo switched: stop
+      if (get().error) return;
+      if (get().rows.length === before && !get().done) return; // no progress
     }
-    if (loaded()) set({ selectedSha: ref.sha, scrollToSha: ref.sha });
+    if (get().epoch !== epoch || !loaded()) return;
+    set((st) => ({ selectedSha: ref.sha, scrollToSha: ref.sha, scrollNonce: st.scrollNonce + 1 }));
   },
 }));

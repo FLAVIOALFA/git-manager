@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { RefInfo, RefKind } from "../../api/types";
 import { useRepoStore } from "../../store/useRepoStore";
 import { buildRefTree, filterRefTree, type RefNode } from "./refTree";
@@ -60,7 +60,7 @@ function Tree({
         const isOpen = forceOpen || open.has(key);
         return (
           <li key={path}>
-            <button className="ref-folder" style={indent} onClick={() => toggle(key)}>
+            <button className="ref-folder" style={indent} aria-expanded={isOpen} onClick={() => toggle(key)}>
               <span className="caret">{isOpen ? "▾" : "▸"}</span>
               <span>{n.label}</span>
             </button>
@@ -91,6 +91,12 @@ export default function Sidebar() {
   const [open, setOpen] = useState<Set<string>>(() => new Set(headFolders(refs)));
   const [collapsed, setCollapsed] = useState<Set<RefKind>>(new Set());
 
+  // Open the HEAD branch's folders whenever a new refs list arrives (adds only; never closes).
+  useEffect(() => {
+    const keys = headFolders(refs);
+    setOpen((prev) => (keys.every((k) => prev.has(k)) ? prev : new Set([...prev, ...keys])));
+  }, [refs]);
+
   const sections = useMemo(
     () =>
       SECTIONS.map((sec) => {
@@ -115,15 +121,17 @@ export default function Sidebar() {
       <input
         className="sidebar-search"
         placeholder="Filtrar ramas y tags"
+        aria-label="Filtrar ramas y tags"
         value={filter}
         onChange={(e) => setFilter(e.target.value)}
       />
       {sections.map((sec) => {
         const isCollapsed = collapsed.has(sec.kind);
         return (
-          <section key={sec.kind} data-testid={`section-${sec.title}`}>
+          <section key={sec.kind} data-testid={`section-${sec.title}`} aria-label={sec.title}>
             <button
               className="section-header"
+              aria-expanded={!isCollapsed}
               onClick={() =>
                 setCollapsed((prev) => {
                   const next = new Set(prev);

@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { RefInfo } from "../../api/types";
@@ -53,5 +53,18 @@ describe("Sidebar", () => {
     await userEvent.type(screen.getByPlaceholderText("Filtrar ramas y tags"), "rb2");
     expect(screen.getByText("RB2-1")).toBeInTheDocument();
     expect(screen.queryByText("v1.0")).not.toBeInTheDocument();
+  });
+});
+
+describe("Sidebar HEAD expansion", () => {
+  it("opens the HEAD folder when refs arrive after mount", async () => {
+    useRepoStore.getState().reset();
+    render(<Sidebar />);
+    expect(screen.queryByText("deep")).not.toBeInTheDocument();
+    act(() => {
+      useRepoStore.setState({ refs: [r("feat/deep", "local", true)] });
+    });
+    expect(await screen.findByText("deep")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /feat/ })).toHaveAttribute("aria-expanded", "true");
   });
 });

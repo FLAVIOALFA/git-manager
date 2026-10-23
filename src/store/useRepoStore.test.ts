@@ -117,3 +117,50 @@ describe("useRepoStore", () => {
     expect(useRepoStore.getState().selectedSha).toBeNull();
   });
 });
+
+describe("useRepoStore fixes", () => {
+  it("jumpToRef stops and selects nothing when the repo is switched mid-jump", async () => {
+    m.getRefs.mockResolvedValue([{ name: "feat", kind: "local", sha: "c9", is_head: false }]);
+    await open();
+    const d = deferred<GraphPage>();
+    m.getGraph.mockReturnValueOnce(d.promise);
+    const jump = useRepoStore.getState().jumpToRef("feat");
+    m.getRefs.mockResolvedValue([]);
+    await open("/other");
+    const calls = m.getGraph.mock.calls.length;
+    d.resolve(page(["c3"], false, 3));
+    await jump;
+    expect(m.getGraph).toHaveBeenCalledTimes(calls);
+    expect(useRepoStore.getState().selectedSha).toBeNull();
+    expect(useRepoStore.getState().repo?.path).toBe("/other");
+  });
+
+  it("a stale error does not block a later jumpToRef", async () => {
+    m.getRefs.mockResolvedValue([{ name: "feat", kind: "local", sha: "c3", is_head: false }]);
+    await open();
+    useRepoStore.setState({ error: "old" });
+    m.getGraph.mockResolvedValueOnce(page(["c3"], true, 3));
+    await useRepoStore.getState().jumpToRef("feat");
+    expect(useRepoStore.getState().selectedSha).toBe("c3");
+    expect(useRepoStore.getState().error).toBeNull();
+  });
+
+  it("openRepo still loads the graph when getRefs fails, and surfaces the error", async () => {
+    m.getRefs.mockRejectedValue({ code: "GitFailed", detail: { stderr: "refs bad" } });
+    await open();
+    const s = useRepoStore.getState();
+    expect(s.rows).toHaveLength(2);
+    expect(s.error).toBe("refs bad");
+  });
+
+  it("two jumps to the same ref produce distinct scroll requests", async () => {
+    m.getRefs.mockResolvedValue([{ name: "feat", kind: "local", sha: "c1", is_head: false }]);
+    await open();
+    await useRepoStore.getState().jumpToRef("feat");
+    const first = useRepoStore.getState().scrollNonce;
+    await useRepoStore.getState().jumpToRef("feat");
+    const s = useRepoStore.getState();
+    expect(s.scrollToSha).toBe("c1");
+    expect(s.scrollNonce).toBe(first + 1);
+  });
+});
