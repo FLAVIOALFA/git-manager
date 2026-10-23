@@ -2,8 +2,14 @@ use std::process::Command;
 
 #[tauri::command]
 fn git_version() -> Result<String, String> {
-    let output = Command::new("git")
-        .arg("--version")
+    let mut cmd = Command::new("git");
+    cmd.arg("--version");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let output = cmd
         .output()
         .map_err(|e| format!("failed to run git: {e}"))?;
     if !output.status.success() {
