@@ -36,7 +36,10 @@ impl RecentRepos {
             std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(&self.paths).map_err(io::Error::other)?;
-        std::fs::write(&self.file, json)
+        // Atomic: write a sibling temp file, then rename over the target.
+        let tmp = self.file.with_extension("json.tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, &self.file)
     }
 
     pub fn list(&self) -> &[String] {

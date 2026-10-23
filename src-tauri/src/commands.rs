@@ -5,9 +5,9 @@ use serde::Serialize;
 use tauri::{Manager, State};
 
 use crate::error::AppError;
+use crate::git::ensure_repo;
 use crate::git::refs::{HeadState, RefInfo, head_state, list_refs};
 use crate::git::status::{WorkingStatus, working_tree_status};
-use crate::git::ensure_repo;
 use crate::repo_store::RecentRepos;
 
 #[derive(Debug, Clone)]
@@ -27,13 +27,8 @@ pub struct RepoInfo {
     pub head: HeadState,
 }
 
-/// Validates `path`, replaces the active repo and records it in the recents.
-/// On error the previous active repo is left untouched.
-pub fn open_repo_impl(
-    active: &mut Option<ActiveRepo>,
-    recent: &mut RecentRepos,
-    path: &str,
-) -> Result<RepoInfo, AppError> {
+/// Runs the git checks for `path` without touching any shared state.
+pub fn validate_repo(path: &str) -> Result<RepoInfo, AppError> {
     let p = Path::new(path);
     ensure_repo(p)?;
     let head = head_state(p)?;
@@ -41,10 +36,26 @@ pub fn open_repo_impl(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string());
-    *active = Some(ActiveRepo { path: p.to_path_buf() });
-    recent.add(path);
-    let _ = recent.save(); // best effort: a failed write must not block opening
     Ok(RepoInfo { path: path.to_string(), name, head })
+}
+
+/// Replaces the active repo and records it in the recents (no git involved).
+pub fn commit_open(active: &mut Option<ActiveRepo>, recent: &mut RecentRepos, info: &RepoInfo) {
+    *active = Some(ActiveRepo { path: PathBuf::from(&info.path) });
+    recent.add(&info.path);
+    let _ = recent.save(); // best effort: a failed write must not block opening
+}
+
+/// Validates `path`, then replaces the active repo and records it in the recents.
+/// On error the previous active repo and the recents are left untouched.
+pub fn open_repo_impl(
+    active: &mut Option<ActiveRepo>,
+    recent: &mut RecentRepos,
+    path: &str,
+) -> Result<RepoInfo, AppError> {
+    let info = validate_repo(path)?;
+    commit_open(active, recent, &info);
+    Ok(info)
 }
 
 pub fn active_path(active: &Option<ActiveRepo>) -> Result<PathBuf, AppError> {
@@ -62,11 +73,25 @@ fn current_path(state: &State<AppState>) -> Result<PathBuf, AppError> {
     active_path(&guard)
 }
 
+/// Runs blocking work (git subprocesses) off the main thread.
+async fn blocking<T, F>(f: F) -> Result<T, AppError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, AppError> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| AppError::GitFailed { stderr: e.to_string() })?
+}
+
 #[tauri::command]
-pub fn open_repo(state: State<AppState>, path: String) -> Result<RepoInfo, AppError> {
+pub async fn open_repo(state: State<'_, AppState>, path: String) -> Result<RepoInfo, AppError> {
+    // Git runs with no lock held; locks are taken only to publish the result.
+    let info = blocking(move || validate_repo(&path)).await?;
     let mut active = state.repo.lock().map_err(lock_err)?;
     let mut recent = state.recent.lock().map_err(lock_err)?;
-    open_repo_impl(&mut active, &mut recent, &path)
+    commit_open(&mut active, &mut recent, &info);
+    Ok(info)
 }
 
 #[tauri::command]
@@ -75,13 +100,15 @@ pub fn list_recent_repos(state: State<AppState>) -> Vec<String> {
 }
 
 #[tauri::command]
-pub fn get_status(state: State<AppState>) -> Result<WorkingStatus, AppError> {
-    working_tree_status(&current_path(&state)?)
+pub async fn get_status(state: State<'_, AppState>) -> Result<WorkingStatus, AppError> {
+    let path = current_path(&state)?;
+    blocking(move || working_tree_status(&path)).await
 }
 
 #[tauri::command]
-pub fn get_refs(state: State<AppState>) -> Result<Vec<RefInfo>, AppError> {
-    list_refs(&current_path(&state)?)
+pub async fn get_refs(state: State<'_, AppState>) -> Result<Vec<RefInfo>, AppError> {
+    let path = current_path(&state)?;
+    blocking(move || list_refs(&path)).await
 }
 
 /// Builds the managed state, loading recents from the app data dir.

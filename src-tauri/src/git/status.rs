@@ -19,16 +19,22 @@ pub fn parse_status(output: &str) -> WorkingStatus {
     while let Some(entry) = entries.next() {
         let mut chars = entry.chars();
         let (Some(x), Some(y)) = (chars.next(), chars.next()) else { continue };
-        let renamed = matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C');
-        if renamed {
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
             entries.next(); // the old path comes as its own NUL-separated field
         }
-        if x == '?' || (x == 'A' && y != 'D') {
-            s.added += 1;
-        } else if x == '!' {
+        let unmerged = x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D');
+        if x == '!' {
             continue;
-        } else if renamed {
+        } else if x == '?' {
+            s.added += 1;
+        } else if unmerged {
             s.modified += 1;
+        } else if x == 'C' || y == 'C' {
+            s.added += 1;
+        } else if x == 'R' || y == 'R' {
+            s.modified += 1;
+        } else if x == 'A' && y != 'D' {
+            s.added += 1;
         } else if x == 'D' || y == 'D' {
             s.deleted += 1;
         } else {
@@ -47,6 +53,25 @@ pub fn working_tree_status(repo: &Path) -> Result<WorkingStatus, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn only(modified: usize, added: usize, deleted: usize) -> WorkingStatus {
+        WorkingStatus { modified, added, deleted }
+    }
+
+    #[test]
+    fn status_pairs_are_classified() {
+        assert_eq!(parse_status("AM a\0"), only(0, 1, 0));
+        assert_eq!(parse_status("MM a\0"), only(1, 0, 0));
+        assert_eq!(parse_status("D  a\0"), only(0, 0, 1));
+        for pair in ["UU", "AA", "DD"] {
+            assert_eq!(parse_status(&format!("{pair} a\0")), only(1, 0, 0), "{pair}");
+        }
+    }
+
+    #[test]
+    fn copy_entry_counts_once_as_added() {
+        assert_eq!(parse_status("C  copy.txt\0orig.txt\0"), only(0, 1, 0));
+    }
 
     #[test]
     fn rename_entry_counts_once() {
