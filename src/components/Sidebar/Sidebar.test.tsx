@@ -30,6 +30,16 @@ describe("Sidebar", () => {
     });
   });
 
+  it("sidebar ref labels are plain rows, never inside the graph pill container", () => {
+    const { container } = render(<Sidebar />);
+    const labels = container.querySelectorAll(".ref-label");
+    expect(labels.length).toBeGreaterThan(0);
+    labels.forEach((l) => {
+      expect(l.closest(".graph-refs")).toBeNull();
+      expect(l.closest(".ref-item")).not.toBeNull();
+    });
+  });
+
   it("shows section counters and marks the HEAD branch with a check", () => {
     render(<Sidebar />);
     expect(within(screen.getByTestId("section-LOCAL")).getByTestId("count")).toHaveTextContent("2");

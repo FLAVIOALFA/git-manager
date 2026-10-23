@@ -5,6 +5,7 @@ import type {
   CommitDetail,
   FileDiff,
   GraphPage,
+  HeadState,
   RefInfo,
   RepoInfo,
   WorkingStatus,
@@ -47,6 +48,7 @@ export function describeError(e: unknown): string {
 
 export const openRepo = (path: string) => call<RepoInfo>("open_repo", { path });
 export const listRecentRepos = () => call<string[]>("list_recent_repos");
+export const getHead = () => call<HeadState>("get_head");
 export const getRefs = () => call<RefInfo[]>("get_refs");
 export const getGraph = (offset: number, limit: number) =>
   call<GraphPage>("get_graph", { offset, limit });

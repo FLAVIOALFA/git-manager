@@ -3,13 +3,15 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../api/git", () => ({
   getStatus: vi.fn(),
+  getHead: vi.fn(),
 }));
 
-import { getStatus } from "../api/git";
+import { getHead, getStatus } from "../api/git";
 import { useRepoStore } from "../store/useRepoStore";
 import Header from "./Header";
 
 const getStatusMock = vi.mocked(getStatus);
+const getHeadMock = vi.mocked(getHead);
 
 function setRepo(head: { branch: string | null; sha: string | null }) {
   useRepoStore.setState({ repo: { path: "/r", name: "proj", head } });
@@ -20,6 +22,8 @@ describe("Header", () => {
     useRepoStore.getState().reset();
     getStatusMock.mockReset();
     getStatusMock.mockResolvedValue({ modified: 0, added: 0, deleted: 0 });
+    getHeadMock.mockReset();
+    getHeadMock.mockImplementation(async () => useRepoStore.getState().repo!.head);
   });
 
   it("shows repo name and branch", async () => {
@@ -83,6 +87,37 @@ describe("Header", () => {
       resolveFirst({ modified: 9, added: 0, deleted: 0 });
     });
     expect(screen.getByLabelText("Estado del working tree")).toHaveTextContent("5 modificados");
+  });
+
+  it("updates the branch label on focus after an external checkout", async () => {
+    setRepo({ branch: "main", sha: "a" });
+    render(<Header />);
+    await waitFor(() => expect(getStatusMock).toHaveBeenCalled());
+    expect(screen.getByText("main")).toBeInTheDocument();
+    getHeadMock.mockResolvedValue({ branch: "feature/x", sha: "b" });
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(await screen.findByText("feature/x")).toBeInTheDocument();
+    expect(screen.queryByText("main")).toBeNull();
+  });
+
+  it("ignores a stale getHead response", async () => {
+    setRepo({ branch: "main", sha: "a" });
+    let resolveFirst!: (v: { branch: string | null; sha: string | null }) => void;
+    getHeadMock.mockReset();
+    getHeadMock.mockReturnValueOnce(new Promise((r) => (resolveFirst = r)));
+    getHeadMock.mockResolvedValueOnce({ branch: "new", sha: "c" });
+    render(<Header />);
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(await screen.findByText("new")).toBeInTheDocument();
+    await act(async () => {
+      resolveFirst({ branch: "old", sha: "z" });
+    });
+    expect(screen.getByText("new")).toBeInTheDocument();
   });
 
   it("'Cambiar repositorio' returns to a clean store", async () => {

@@ -11,6 +11,7 @@ function App() {
   const error = useRepoStore((s) => s.error);
   const errorCode = useRepoStore((s) => s.errorCode);
   const dismissError = useRepoStore((s) => s.dismissError);
+  const retry = useRepoStore((s) => s.retry);
 
   if (errorCode === "GitNotFound") return <ErrorScreen />;
   if (!repo) return <Welcome />;
@@ -23,6 +24,7 @@ function App() {
         {error && (
           <div role="alert" className="error error-banner">
             <span>{error}</span>
+            <button onClick={() => void retry()}>Reintentar</button>
             <button aria-label="Cerrar" onClick={dismissError}>
               ×
             </button>

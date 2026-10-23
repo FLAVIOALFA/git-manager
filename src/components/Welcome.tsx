@@ -7,6 +7,7 @@ export default function Welcome() {
   const storeError = useRepoStore((s) => s.error);
   const [recent, setRecent] = useState<string[]>([]);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [opening, setOpening] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -18,21 +19,26 @@ export default function Welcome() {
     };
   }, []);
 
-  const choose = async () => {
+  const open = async (get: () => Promise<string | null>) => {
+    if (opening) return;
+    setOpening(true);
     try {
-      const path = await pickFolder();
+      const path = await get();
       if (path) await openRepo(path);
     } catch (e) {
       setLocalError(describeError(e));
+    } finally {
+      setOpening(false);
     }
   };
+  const choose = () => open(pickFolder);
 
   const error = storeError ?? localError;
 
   return (
     <main className="welcome">
       <h1>Kraken Clone</h1>
-      <button className="primary" onClick={() => void choose()}>
+      <button className="primary" disabled={opening} onClick={() => void choose()}>
         Abrir repositorio
       </button>
       {error && <p role="alert" className="error">{error}</p>}
@@ -42,7 +48,7 @@ export default function Welcome() {
           <ul className="recent">
             {recent.map((p) => (
               <li key={p}>
-                <button onClick={() => void openRepo(p)}>{p}</button>
+                <button disabled={opening} onClick={() => void open(async () => p)}>{p}</button>
               </li>
             ))}
           </ul>

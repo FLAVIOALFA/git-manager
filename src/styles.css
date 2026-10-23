@@ -41,14 +41,14 @@ button {
 .graph-row:hover { background: var(--bg-hover); }
 .graph-row.selected { background: #1b2a40; box-shadow: inset 2px 0 0 var(--accent); }
 .graph-refs { display: flex; gap: 4px; overflow: hidden; justify-content: flex-end; min-width: 0; }
-.ref-label {
+.graph-refs .ref-label {
   font-size: 11px; padding: 1px 6px; border-radius: 8px; overflow: hidden;
   text-overflow: ellipsis; max-width: 120px; border: 1px solid var(--border); background: var(--bg-panel);
 }
-.ref-local { color: var(--ok); border-color: var(--ok); }
-.ref-remote { color: var(--accent); border-color: var(--accent); }
-.ref-tag { color: #ffd166; border-color: #ffd166; border-radius: 3px; }
-.ref-label[data-head="true"] { background: var(--accent); color: #0f1115; font-weight: 600; }
+.graph-refs .ref-local { color: var(--ok); border-color: var(--ok); }
+.graph-refs .ref-remote { color: var(--accent); border-color: var(--accent); }
+.graph-refs .ref-tag { color: #ffd166; border-color: #ffd166; border-radius: 3px; }
+.graph-refs .ref-label[data-head="true"] { background: var(--accent); color: #0f1115; font-weight: 600; }
 .graph-cell { position: relative; height: 28px; }
 .graph-svg { display: block; overflow: visible; }
 .graph-avatar { position: absolute; display: flex; }
@@ -104,7 +104,8 @@ button {
   text-align: left;
 }
 .ref-item:hover, .ref-folder:hover, .recent button:hover { background: var(--bg-hover); }
-.ref-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Sidebar ref rows: plain text, no pill box and no width cap (pill styling lives under .graph-refs). */
+.ref-item .ref-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .ref-item.head { font-weight: 600; }
 .head-mark { margin-left: auto; margin-right: 8px; color: var(--ok); }
 .caret { width: 10px; color: var(--text-dim); }
@@ -177,5 +178,6 @@ button {
 .switch-repo:hover { background: var(--bg-hover); }
 .error-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border: 1px solid var(--danger); border-radius: 4px; }
 .error-banner button { color: var(--danger); font-size: 16px; line-height: 1; }
+.error-banner button:first-of-type { margin-left: auto; font-size: 13px; }
 .error-screen { max-width: 520px; margin: 0 auto; padding-top: 12vh; display: flex; flex-direction: column; gap: 12px; }
 .error-screen .primary { align-self: flex-start; }

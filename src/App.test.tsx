@@ -9,6 +9,7 @@ vi.mock("./api/git", () => ({
   getRefs: vi.fn(),
   getGraph: vi.fn(),
   getStatus: vi.fn(async () => ({ modified: 0, added: 0, deleted: 0 })),
+  getHead: vi.fn(async () => ({ branch: "main", sha: "a" })),
 }));
 
 import App from "./App";
@@ -17,10 +18,11 @@ import { useRepoStore } from "./store/useRepoStore";
 const repo = { path: "/r", name: "proj", head: { branch: "main", sha: "a" } };
 
 const realOpenRepo = useRepoStore.getState().openRepo;
+const realRetry = useRepoStore.getState().retry;
 
 describe("App", () => {
   beforeEach(() => {
-    useRepoStore.setState({ openRepo: realOpenRepo });
+    useRepoStore.setState({ openRepo: realOpenRepo, retry: realRetry });
     useRepoStore.getState().reset();
   });
 
@@ -78,5 +80,27 @@ describe("App", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     expect(useRepoStore.getState().error).toBeNull();
     await waitFor(() => expect(useRepoStore.getState().errorCode).toBeNull());
+  });
+
+  it("generic error banner has Reintentar that reloads the open repo", async () => {
+    const retry = vi.fn(async () => {});
+    useRepoStore.setState({ repo, error: "Git falló", errorCode: "GitFailed", retry });
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "Reintentar" }));
+    expect(retry).toHaveBeenCalledTimes(1);
+  });
+
+  it("recovers a blank graph (empty rows + error) through Reintentar", async () => {
+    const api = await import("./api/git");
+    vi.mocked(api.openRepo).mockResolvedValue(repo);
+    vi.mocked(api.getRefs).mockResolvedValue([]);
+    vi.mocked(api.getGraph).mockResolvedValue({ rows: [], next_offset: 0, done: true });
+    useRepoStore.setState({ repo, rows: [], done: false, error: "Git falló", errorCode: "GitFailed" });
+    render(<App />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Git falló");
+    fireEvent.click(screen.getByRole("button", { name: "Reintentar" }));
+    await waitFor(() => expect(useRepoStore.getState().error).toBeNull());
+    expect(api.openRepo).toHaveBeenCalledWith("/r");
+    expect(api.getGraph).toHaveBeenCalled();
   });
 });
