@@ -1,9 +1,12 @@
+pub mod commands;
 pub mod error;
 pub mod git;
 pub mod graph;
+pub mod repo_store;
 
 use error::AppError;
 use std::path::Path;
+use tauri::Manager;
 
 #[tauri::command]
 fn git_version() -> Result<String, AppError> {
@@ -13,7 +16,19 @@ fn git_version() -> Result<String, AppError> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![git_version])
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let state = commands::build_state(app);
+            app.manage(state);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            git_version,
+            commands::open_repo,
+            commands::list_recent_repos,
+            commands::get_status,
+            commands::get_refs
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
