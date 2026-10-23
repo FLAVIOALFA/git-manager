@@ -1,5 +1,6 @@
 pub mod error;
 pub mod git;
+pub mod graph;
 
 use error::AppError;
 use std::path::Path;
