@@ -4,6 +4,11 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
+#[cfg(windows)]
+const NULL_DEVICE: &str = "NUL";
+#[cfg(not(windows))]
+const NULL_DEVICE: &str = "/dev/null";
+
 const AUTHOR_DATE: &str = "2020-01-01T00:00:00+0000";
 
 /// Throwaway git repository for integration tests.
@@ -41,6 +46,8 @@ impl TempRepo {
         let out = Command::new("git")
             .args(args)
             .current_dir(&self.path)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
             .env("GIT_AUTHOR_NAME", "Test User")
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
             .env("GIT_AUTHOR_DATE", AUTHOR_DATE)
@@ -64,7 +71,7 @@ impl TempRepo {
         let name = format!("file{}.txt", self.counter);
         std::fs::write(self.path.join(&name), format!("{msg}\n")).expect("write file");
         self.git(&["add", &name]);
-        self.git(&["commit", "-q", "-m", msg]);
+        self.git(&["-c", "commit.gpgsign=false", "commit", "-q", "-m", msg]);
         self.git(&["rev-parse", "HEAD"])
     }
 }

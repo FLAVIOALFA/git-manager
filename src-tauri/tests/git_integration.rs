@@ -2,7 +2,8 @@ mod common;
 
 use common::TempRepo;
 use kraken_lib::error::AppError;
-use kraken_lib::git::{ensure_repo, run_git};
+use kraken_lib::git::log::{LOG_ARGS, LogReader};
+use kraken_lib::git::{ensure_repo, run_git, spawn_git};
 
 #[test]
 fn ensure_repo_ok_on_temp_repo() {
@@ -43,4 +44,22 @@ fn app_error_serializes_with_code_and_detail() {
     assert_eq!(v["detail"]["stderr"], "boom");
     let v = serde_json::to_value(AppError::NotARepo).unwrap();
     assert_eq!(v["code"], "NotARepo");
+}
+
+#[test]
+fn log_parses_unicode_and_quotes_subject_intact() {
+    let mut repo = TempRepo::new();
+    let subject = "línea\"con comillas 🚀";
+    let sha = repo.commit(subject);
+    let mut child = spawn_git(repo.path(), LOG_ARGS).unwrap();
+    let mut reader = LogReader::new(std::io::BufReader::new(child.stdout.take().unwrap()));
+    let c = reader.next_commit().expect("one commit");
+    assert!(reader.next_commit().is_none());
+    child.wait().unwrap();
+    assert_eq!(c.sha, sha);
+    assert_eq!(c.subject, subject);
+    assert!(c.parents.is_empty());
+    assert_eq!(c.author_name, "Test User");
+    assert_eq!(c.author_email, "test@example.com");
+    assert_eq!(c.date, "2020-01-01T00:00:00+00:00");
 }
