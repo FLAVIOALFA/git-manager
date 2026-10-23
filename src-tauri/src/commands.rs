@@ -16,6 +16,8 @@ pub struct ActiveRepo {
     pub path: PathBuf,
     /// Streaming `git log` session for the paginated graph; dropped (child killed) with the repo.
     pub graph: Option<GraphSession>,
+    /// Bumped on every graph restart; guards stale put-backs. Carried (+1) across reopen.
+    pub graph_gen: u64,
 }
 
 pub struct AppState {
@@ -43,10 +45,24 @@ pub fn validate_repo(path: &str) -> Result<RepoInfo, AppError> {
 }
 
 /// Replaces the active repo and records it in the recents (no git involved).
-pub fn commit_open(active: &mut Option<ActiveRepo>, recent: &mut RecentRepos, info: &RepoInfo) {
-    *active = Some(ActiveRepo { path: PathBuf::from(&info.path), graph: None });
+/// Returns the replaced repo: drop it after releasing locks (dropping its session kills git).
+/// The new repo's generation is strictly larger than the old one's, so any in-flight
+/// `graph_put` holding the old generation is rejected.
+#[must_use]
+pub fn commit_open(
+    active: &mut Option<ActiveRepo>,
+    recent: &mut RecentRepos,
+    info: &RepoInfo,
+) -> Option<ActiveRepo> {
+    let graph_gen = active.as_ref().map_or(0, |a| a.graph_gen + 1);
+    let old = active.replace(ActiveRepo {
+        path: PathBuf::from(&info.path),
+        graph: None,
+        graph_gen,
+    });
     recent.add(&info.path);
     let _ = recent.save(); // best effort: a failed write must not block opening
+    old
 }
 
 /// Validates `path`, then replaces the active repo and records it in the recents.
@@ -57,7 +73,7 @@ pub fn open_repo_impl(
     path: &str,
 ) -> Result<RepoInfo, AppError> {
     let info = validate_repo(path)?;
-    commit_open(active, recent, &info);
+    let _old = commit_open(active, recent, &info);
     Ok(info)
 }
 
@@ -91,9 +107,12 @@ where
 pub async fn open_repo(state: State<'_, AppState>, path: String) -> Result<RepoInfo, AppError> {
     // Git runs with no lock held; locks are taken only to publish the result.
     let info = blocking(move || validate_repo(&path)).await?;
-    let mut active = state.repo.lock().map_err(lock_err)?;
-    let mut recent = state.recent.lock().map_err(lock_err)?;
-    commit_open(&mut active, &mut recent, &info);
+    let old = {
+        let mut active = state.repo.lock().map_err(lock_err)?;
+        let mut recent = state.recent.lock().map_err(lock_err)?;
+        commit_open(&mut active, &mut recent, &info)
+    };
+    drop(old); // kills the old graph session's git child outside the lock
     Ok(info)
 }
 
@@ -120,20 +139,37 @@ fn invalid_offset() -> AppError {
 
 /// Step 1 (lock briefly): decide what to do for `offset`. Returns the repo path and the
 /// session to continue (`None` = start a new one). A mismatching offset leaves state intact.
-pub fn graph_take(
-    active: &mut Option<ActiveRepo>,
-    offset: usize,
-) -> Result<(PathBuf, Option<GraphSession>), AppError> {
+pub struct GraphTake {
+    pub path: PathBuf,
+    /// Generation of the graph slot at take time; `graph_put` requires it unchanged.
+    pub generation: u64,
+    pub session: Option<GraphSession>,
+    /// A replaced session. Drop it AFTER releasing the repo lock (dropping kills git).
+    pub stale: Option<GraphSession>,
+}
+
+pub fn graph_take(active: &mut Option<ActiveRepo>, offset: usize) -> Result<GraphTake, AppError> {
     let repo = active.as_mut().ok_or_else(|| AppError::GitFailed {
         stderr: "no repository open".to_string(),
     })?;
     if offset == 0 {
-        // Drop the old session (if any): this kills its git child.
-        repo.graph = None;
-        return Ok((repo.path.clone(), None));
+        // Restart: invalidate any in-flight continuation.
+        repo.graph_gen += 1;
+        let stale = repo.graph.take();
+        return Ok(GraphTake {
+            path: repo.path.clone(),
+            generation: repo.graph_gen,
+            session: None,
+            stale,
+        });
     }
     match repo.graph.as_ref() {
-        Some(s) if s.emitted() == offset => Ok((repo.path.clone(), repo.graph.take())),
+        Some(s) if s.emitted() == offset => Ok(GraphTake {
+            path: repo.path.clone(),
+            generation: repo.graph_gen,
+            session: repo.graph.take(),
+            stale: None,
+        }),
         _ => Err(invalid_offset()),
     }
 }
@@ -152,12 +188,21 @@ pub fn graph_run(
     Ok((page, session))
 }
 
-/// Step 3 (lock briefly): put the session back only if the same repo is still active.
-pub fn graph_put(active: &mut Option<ActiveRepo>, path: &Path, session: GraphSession) {
-    if let Some(repo) = active.as_mut() {
-        if repo.path == path {
-            repo.graph = Some(session);
+/// Step 3 (lock briefly): put the session back only if the same repo AND generation are
+/// still current. Returns the session that was rejected or replaced, if any; the caller
+/// drops it after releasing the lock.
+#[must_use]
+pub fn graph_put(
+    active: &mut Option<ActiveRepo>,
+    path: &Path,
+    generation: u64,
+    session: GraphSession,
+) -> Option<GraphSession> {
+    match active.as_mut() {
+        Some(repo) if repo.path == path && repo.graph_gen == generation => {
+            repo.graph.replace(session)
         }
+        _ => Some(session),
     }
 }
 
@@ -167,9 +212,17 @@ pub fn graph_page_impl(
     offset: usize,
     limit: usize,
 ) -> Result<GraphPage, AppError> {
-    let (path, session) = graph_take(&mut *repo.lock().map_err(lock_err)?, offset)?;
-    let (page, session) = graph_run(&path, session, limit)?;
-    graph_put(&mut *repo.lock().map_err(lock_err)?, &path, session);
+    let t = {
+        let mut g = repo.lock().map_err(lock_err)?;
+        graph_take(&mut g, offset)?
+    };
+    drop(t.stale);
+    let (page, session) = graph_run(&t.path, t.session, limit)?;
+    let rejected = {
+        let mut g = repo.lock().map_err(lock_err)?;
+        graph_put(&mut g, &t.path, t.generation, session)
+    };
+    drop(rejected);
     Ok(page)
 }
 
@@ -179,10 +232,19 @@ pub async fn get_graph(
     offset: usize,
     limit: usize,
 ) -> Result<GraphPage, AppError> {
-    let (path, session) = graph_take(&mut *state.repo.lock().map_err(lock_err)?, offset)?;
+    let t = {
+        let mut g = state.repo.lock().map_err(lock_err)?;
+        graph_take(&mut g, offset)?
+    };
+    let GraphTake { path, generation, session, stale } = t;
+    drop(stale);
     let p = path.clone();
     let (page, session) = blocking(move || graph_run(&p, session, limit)).await?;
-    graph_put(&mut *state.repo.lock().map_err(lock_err)?, &path, session);
+    let rejected = {
+        let mut g = state.repo.lock().map_err(lock_err)?;
+        graph_put(&mut g, &path, generation, session)
+    };
+    drop(rejected);
     Ok(page)
 }
 

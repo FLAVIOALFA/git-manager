@@ -143,7 +143,7 @@ fn dropping_session_mid_stream_kills_git() {
 }
 
 fn active_for(repo: &TempRepo) -> Mutex<Option<ActiveRepo>> {
-    Mutex::new(Some(ActiveRepo { path: repo.path().to_path_buf(), graph: None }))
+    Mutex::new(Some(ActiveRepo { path: repo.path().to_path_buf(), graph: None, graph_gen: 0 }))
 }
 
 #[test]
@@ -174,4 +174,87 @@ fn offset_rules() {
 fn no_active_repo_is_an_error() {
     let active: Mutex<Option<ActiveRepo>> = Mutex::new(None);
     assert!(graph_page_impl(&active, 0, 2).is_err());
+}
+
+#[test]
+fn zero_limit_still_makes_progress() {
+    let (repo, _) = five_commit_repo();
+    let mut s = start(&repo);
+    let mut total = 0;
+    for _ in 0..20 {
+        let p = s.next_page(0).unwrap();
+        total += p.rows.len();
+        if p.done {
+            break;
+        }
+    }
+    assert_eq!(total, 5);
+}
+
+use kraken_lib::commands::{commit_open, graph_put, graph_run, graph_take, validate_repo};
+use kraken_lib::repo_store::RecentRepos;
+
+fn lock(m: &Mutex<Option<ActiveRepo>>) -> std::sync::MutexGuard<'_, Option<ActiveRepo>> {
+    m.lock().unwrap()
+}
+
+/// Runs page 0 (size 2) and installs the session, as get_graph does.
+fn first_page(active: &Mutex<Option<ActiveRepo>>) {
+    let t = graph_take(&mut lock(active), 0).unwrap();
+    let (_, s) = graph_run(&t.path, t.session, 2).unwrap();
+    assert!(graph_put(&mut lock(active), &t.path, t.generation, s).is_none());
+}
+
+#[test]
+fn stale_continuation_cannot_overwrite_a_restart() {
+    let (repo, _) = five_commit_repo();
+    let active = active_for(&repo);
+    first_page(&active);
+    // continuation (offset 2) is taken and "in flight"
+    let slow = graph_take(&mut lock(&active), 2).unwrap();
+    let (_, slow_session) = graph_run(&slow.path, slow.session, 2).unwrap(); // emitted = 4
+    // meanwhile a restart installs a new session (emitted = 2)
+    first_page(&active);
+    // the stale session comes back: rejected
+    let rejected = graph_put(&mut lock(&active), &slow.path, slow.generation, slow_session);
+    assert!(rejected.is_some());
+    drop(rejected);
+    // newer session still continues at its own offset
+    let p = graph_page_impl(&active, 2, 2).unwrap();
+    assert_eq!(p.next_offset, 4);
+}
+
+#[test]
+fn put_after_reopening_same_path_is_dropped() {
+    let (repo, _) = five_commit_repo();
+    let active = active_for(&repo);
+    first_page(&active);
+    let t = graph_take(&mut lock(&active), 2).unwrap();
+    let (_, s) = graph_run(&t.path, t.session, 2).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut recent = RecentRepos::load(data.path());
+    let info = validate_repo(repo.path().to_str().unwrap()).unwrap();
+    let old = commit_open(&mut lock(&active), &mut recent, &info);
+    drop(old);
+    let rejected = graph_put(&mut lock(&active), &t.path, t.generation, s);
+    assert!(rejected.is_some(), "stale session must not be installed after reopen");
+    assert!(lock(&active).as_ref().unwrap().graph.is_none());
+    assert!(matches!(graph_page_impl(&active, 2, 2), Err(AppError::GitFailed { .. })));
+}
+
+#[test]
+fn put_after_switching_repo_is_dropped() {
+    let (repo, _) = five_commit_repo();
+    let (other, _) = five_commit_repo();
+    let active = active_for(&repo);
+    first_page(&active);
+    let t = graph_take(&mut lock(&active), 2).unwrap();
+    let (_, s) = graph_run(&t.path, t.session, 2).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut recent = RecentRepos::load(data.path());
+    let info = validate_repo(other.path().to_str().unwrap()).unwrap();
+    drop(commit_open(&mut lock(&active), &mut recent, &info));
+    let rejected = graph_put(&mut lock(&active), &t.path, t.generation, s);
+    assert!(rejected.is_some());
+    assert!(lock(&active).as_ref().unwrap().graph.is_none());
 }

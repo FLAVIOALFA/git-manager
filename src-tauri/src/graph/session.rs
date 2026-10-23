@@ -91,6 +91,7 @@ impl GraphSession {
             self.done = true;
             return Err(git_failed());
         }
+        let limit = limit.max(1); // a 0 limit would make a loop-until-done caller spin forever
         let mut rows = Vec::new();
         while !self.done && rows.len() < limit {
             match self.reader.next_commit() {
