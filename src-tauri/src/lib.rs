@@ -27,7 +27,8 @@ pub fn run() {
             commands::open_repo,
             commands::list_recent_repos,
             commands::get_status,
-            commands::get_refs
+            commands::get_refs,
+            commands::get_graph
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

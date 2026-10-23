@@ -7,12 +7,15 @@ use tauri::{Manager, State};
 use crate::error::AppError;
 use crate::git::ensure_repo;
 use crate::git::refs::{HeadState, RefInfo, head_state, list_refs};
+use crate::graph::session::{GraphPage, GraphSession};
 use crate::git::status::{WorkingStatus, working_tree_status};
 use crate::repo_store::RecentRepos;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ActiveRepo {
     pub path: PathBuf,
+    /// Streaming `git log` session for the paginated graph; dropped (child killed) with the repo.
+    pub graph: Option<GraphSession>,
 }
 
 pub struct AppState {
@@ -41,7 +44,7 @@ pub fn validate_repo(path: &str) -> Result<RepoInfo, AppError> {
 
 /// Replaces the active repo and records it in the recents (no git involved).
 pub fn commit_open(active: &mut Option<ActiveRepo>, recent: &mut RecentRepos, info: &RepoInfo) {
-    *active = Some(ActiveRepo { path: PathBuf::from(&info.path) });
+    *active = Some(ActiveRepo { path: PathBuf::from(&info.path), graph: None });
     recent.add(&info.path);
     let _ = recent.save(); // best effort: a failed write must not block opening
 }
@@ -109,6 +112,78 @@ pub async fn get_status(state: State<'_, AppState>) -> Result<WorkingStatus, App
 pub async fn get_refs(state: State<'_, AppState>) -> Result<Vec<RefInfo>, AppError> {
     let path = current_path(&state)?;
     blocking(move || list_refs(&path)).await
+}
+
+fn invalid_offset() -> AppError {
+    AppError::GitFailed { stderr: "offset inválido".into() }
+}
+
+/// Step 1 (lock briefly): decide what to do for `offset`. Returns the repo path and the
+/// session to continue (`None` = start a new one). A mismatching offset leaves state intact.
+pub fn graph_take(
+    active: &mut Option<ActiveRepo>,
+    offset: usize,
+) -> Result<(PathBuf, Option<GraphSession>), AppError> {
+    let repo = active.as_mut().ok_or_else(|| AppError::GitFailed {
+        stderr: "no repository open".to_string(),
+    })?;
+    if offset == 0 {
+        // Drop the old session (if any): this kills its git child.
+        repo.graph = None;
+        return Ok((repo.path.clone(), None));
+    }
+    match repo.graph.as_ref() {
+        Some(s) if s.emitted() == offset => Ok((repo.path.clone(), repo.graph.take())),
+        _ => Err(invalid_offset()),
+    }
+}
+
+/// Step 2 (no lock held): git IO. Creates the session when none was handed over.
+pub fn graph_run(
+    path: &Path,
+    session: Option<GraphSession>,
+    limit: usize,
+) -> Result<(GraphPage, GraphSession), AppError> {
+    let mut session = match session {
+        Some(s) => s,
+        None => GraphSession::start(path, list_refs(path)?)?,
+    };
+    let page = session.next_page(limit)?;
+    Ok((page, session))
+}
+
+/// Step 3 (lock briefly): put the session back only if the same repo is still active.
+pub fn graph_put(active: &mut Option<ActiveRepo>, path: &Path, session: GraphSession) {
+    if let Some(repo) = active.as_mut() {
+        if repo.path == path {
+            repo.graph = Some(session);
+        }
+    }
+}
+
+/// Synchronous composition of take/run/put; the mutex is never held during git IO.
+pub fn graph_page_impl(
+    repo: &Mutex<Option<ActiveRepo>>,
+    offset: usize,
+    limit: usize,
+) -> Result<GraphPage, AppError> {
+    let (path, session) = graph_take(&mut *repo.lock().map_err(lock_err)?, offset)?;
+    let (page, session) = graph_run(&path, session, limit)?;
+    graph_put(&mut *repo.lock().map_err(lock_err)?, &path, session);
+    Ok(page)
+}
+
+#[tauri::command]
+pub async fn get_graph(
+    state: State<'_, AppState>,
+    offset: usize,
+    limit: usize,
+) -> Result<GraphPage, AppError> {
+    let (path, session) = graph_take(&mut *state.repo.lock().map_err(lock_err)?, offset)?;
+    let p = path.clone();
+    let (page, session) = blocking(move || graph_run(&p, session, limit)).await?;
+    graph_put(&mut *state.repo.lock().map_err(lock_err)?, &path, session);
+    Ok(page)
 }
 
 /// Builds the managed state, loading recents from the app data dir.
