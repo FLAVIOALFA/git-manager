@@ -8,6 +8,7 @@ use crate::error::AppError;
 use crate::git::ensure_repo;
 use crate::git::refs::{HeadState, RefInfo, head_state, list_refs};
 use crate::graph::session::{GraphPage, GraphSession};
+use crate::git::show::{CommitDetail, FileDiff, commit_detail, file_diff};
 use crate::git::status::{WorkingStatus, working_tree_status};
 use crate::repo_store::RecentRepos;
 
@@ -131,6 +132,22 @@ pub async fn get_status(state: State<'_, AppState>) -> Result<WorkingStatus, App
 pub async fn get_refs(state: State<'_, AppState>) -> Result<Vec<RefInfo>, AppError> {
     let path = current_path(&state)?;
     blocking(move || list_refs(&path)).await
+}
+
+#[tauri::command]
+pub async fn get_commit(state: State<'_, AppState>, sha: String) -> Result<CommitDetail, AppError> {
+    let path = current_path(&state)?;
+    blocking(move || commit_detail(&path, &sha)).await
+}
+
+#[tauri::command]
+pub async fn get_diff(
+    state: State<'_, AppState>,
+    sha: String,
+    path: String,
+) -> Result<FileDiff, AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || file_diff(&repo, &sha, &path)).await
 }
 
 fn invalid_offset() -> AppError {
