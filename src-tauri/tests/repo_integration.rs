@@ -57,3 +57,31 @@ fn open_repo_returns_name_and_head() {
     assert_eq!(recent.list()[0], repo.path().to_str().unwrap());
     assert_eq!(RecentRepos::load(data.path()).list().len(), 1);
 }
+
+#[test]
+fn status_does_not_refresh_the_index() {
+    let mut repo = TempRepo::new();
+    repo.commit("one"); // file1.txt
+    let index = repo.path().join(".git").join("index");
+    // Make the stat cache stale: same content, newer mtime. A plain `git status`
+    // would rewrite the index to refresh it (taking index.lock).
+    let f = std::fs::OpenOptions::new().write(true).open(repo.path().join("file1.txt")).unwrap();
+    f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+    drop(f);
+    let before = std::fs::read(&index).unwrap();
+    assert_eq!(working_tree_status(repo.path()).unwrap(), WorkingStatus::default());
+    assert_eq!(std::fs::read(&index).unwrap(), before, "index must be untouched");
+}
+
+#[test]
+fn log_show_signature_in_config_does_not_pollute_records() {
+    use kraken_lib::git::show::commit_detail;
+    let mut repo = TempRepo::new();
+    let sha = repo.commit("signed? no");
+    repo.git(&["config", "log.showSignature", "true"]);
+    let d = commit_detail(repo.path(), &sha).unwrap();
+    assert_eq!(d.commit.subject, "signed? no");
+    assert_eq!(d.commit.sha, sha);
+    let out = kraken_lib::git::run_git(repo.path(), &["log", "--format=%H"]).unwrap();
+    assert_eq!(out.trim(), sha);
+}
