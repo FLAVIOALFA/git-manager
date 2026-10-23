@@ -1,21 +1,12 @@
-use std::process::Command;
+pub mod error;
+pub mod git;
+
+use error::AppError;
+use std::path::Path;
 
 #[tauri::command]
-fn git_version() -> Result<String, String> {
-    let mut cmd = Command::new("git");
-    cmd.arg("--version");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    let output = cmd
-        .output()
-        .map_err(|e| format!("failed to run git: {e}"))?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+fn git_version() -> Result<String, AppError> {
+    Ok(git::run_git(Path::new("."), &["--version"])?.trim().to_string())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
