@@ -7,9 +7,9 @@ use tauri::{Manager, State};
 use crate::error::AppError;
 use crate::git::ensure_repo;
 use crate::git::refs::{HeadState, RefInfo, head_state, list_refs};
-use crate::graph::session::{GraphPage, GraphSession};
 use crate::git::show::{CommitDetail, FileDiff, commit_detail, file_diff};
 use crate::git::status::{WorkingStatus, working_tree_status};
+use crate::graph::session::{GraphPage, GraphSession};
 use crate::repo_store::RecentRepos;
 
 #[derive(Debug)]

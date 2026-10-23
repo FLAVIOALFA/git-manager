@@ -99,9 +99,10 @@ pub fn commit_detail(repo: &Path, sha: &str) -> Result<CommitDetail, AppError> {
     })?;
     let body = body.trim_end().to_string();
 
-    let base = ["show", "--first-parent", "-M", "--root", "--format=", "-z"];
+    let mut base = SHOW_BASE.to_vec();
+    base.push("-z");
     let run = |extra: &str| {
-        let mut args = base.to_vec();
+        let mut args = base.clone();
         args.push(extra);
         args.push(sha);
         run_git(repo, &args)
@@ -117,19 +118,50 @@ pub fn commit_detail(repo: &Path, sha: &str) -> Result<CommitDetail, AppError> {
     Ok(CommitDetail { commit, body, files })
 }
 
+/// Global + show flags shared by every `show` call: literal pathspecs and no user-config
+/// influence (color, external diff, textconv) on the output.
+const SHOW_BASE: [&str; 9] = [
+    "--literal-pathspecs",
+    "show",
+    "--first-parent",
+    "-M",
+    "--root",
+    "--format=",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+];
+
+/// Diff of `path` in `sha` (against the first parent). A path that is not part of the commit
+/// yields `FileDiff { binary: false, text: "" }`, not an error. For a renamed file the old
+/// path is included in the pathspec so git reports a rename, not a whole-file add.
 pub fn file_diff(repo: &Path, sha: &str, path: &str) -> Result<FileDiff, AppError> {
     validate_sha(sha)?;
-    let base = ["show", "--first-parent", "-M", "--root", "--format="];
+    let listing = {
+        let mut args = SHOW_BASE.to_vec();
+        args.extend(["-z", "--name-status", sha]);
+        run_git(repo, &args)?
+    };
+    let old = parse_name_status(&listing)
+        .into_iter()
+        .find(|(_, _, p)| p == path)
+        .and_then(|(_, old, _)| old);
+    let mut specs = vec!["--", path];
+    if let Some(o) = old.as_deref() {
+        specs.push(o);
+    }
     let numstat = {
-        let mut args = base.to_vec();
-        args.extend(["--numstat", sha, "--", path]);
+        let mut args = SHOW_BASE.to_vec();
+        args.extend(["--numstat", sha]);
+        args.extend(&specs);
         run_git(repo, &args)?
     };
     if numstat.lines().next().is_some_and(|l| l.starts_with("-\t-\t")) {
         return Ok(FileDiff { binary: true, text: String::new() });
     }
-    let mut args = base.to_vec();
-    args.extend(["--patch", sha, "--", path]);
+    let mut args = SHOW_BASE.to_vec();
+    args.extend(["--patch", sha]);
+    args.extend(&specs);
     Ok(FileDiff { binary: false, text: run_git(repo, &args)? })
 }
 

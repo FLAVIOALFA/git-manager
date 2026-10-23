@@ -20,7 +20,7 @@ fn commit_all(repo: &TempRepo, msg: &str) -> String {
 
 #[test]
 fn added_modified_renamed_with_counts() {
-    let mut repo = TempRepo::new();
+    let repo = TempRepo::new();
     write(&repo, "mod.txt", b"a\nb\nc\n");
     write(&repo, "old.txt", b"one\ntwo\nthree\nfour\nfive\nsix\n");
     commit_all(&repo, "base");
@@ -28,7 +28,6 @@ fn added_modified_renamed_with_counts() {
     repo.git(&["mv", "old.txt", "new name.txt"]);
     write(&repo, "added.txt", b"x\ny\n");
     let sha = commit_all(&repo, "change");
-    let _ = &mut repo;
 
     let d = commit_detail(repo.path(), &sha).unwrap();
     assert_eq!(d.commit.sha, sha);
@@ -69,7 +68,6 @@ fn merge_commit_diffs_against_first_parent() {
     commit_all(&repo, "main work");
     repo.git(&["-c", "commit.gpgsign=false", "merge", "-q", "--no-ff", "-m", "merge feature", "feature"]);
     let sha = repo.git(&["rev-parse", "HEAD"]);
-    let _ = &mut repo;
 
     let d = commit_detail(repo.path(), &sha).unwrap();
     assert_eq!(d.commit.parents.len(), 2);
@@ -131,4 +129,85 @@ fn body_multiline_and_empty() {
     write(&repo, "b.txt", b"b\n");
     let sha2 = commit_all(&repo, "only subject");
     assert_eq!(commit_detail(repo.path(), &sha2).unwrap().body, "");
+}
+
+fn numstat_of(diff_sha_repo: &TempRepo, sha: &str, specs: &[&str]) -> String {
+    let mut a = vec!["show", "--first-parent", "-M", "--root", "--format=", "--numstat", sha, "--"];
+    a.extend(specs);
+    diff_sha_repo.git(&a)
+}
+
+#[test]
+fn rename_with_edit_is_a_rename_diff() {
+    let repo = TempRepo::new();
+    let body: String = (1..=20).map(|i| format!("line {i}\n")).collect();
+    write(&repo, "old.txt", body.as_bytes());
+    commit_all(&repo, "base");
+    repo.git(&["mv", "old.txt", "new.txt"]);
+    write(&repo, "new.txt", body.replace("line 10\n", "line TEN\n").as_bytes());
+    let sha = commit_all(&repo, "rename+edit");
+
+    let d = commit_detail(repo.path(), &sha).unwrap();
+    let fc = &d.files[0];
+    assert_eq!((fc.status, fc.old_path.as_deref()), ('R', Some("old.txt")));
+    let diff = file_diff(repo.path(), &sha, "new.txt").unwrap();
+    assert!(diff.text.contains("rename from old.txt"), "{}", diff.text);
+    assert!(diff.text.contains("similarity index"), "{}", diff.text);
+    assert!(!diff.text.contains("new file mode"), "{}", diff.text);
+    assert!(diff.text.contains("+line TEN") && diff.text.contains("-line 10"));
+    assert!(!diff.text.contains("+line 1\n"), "{}", diff.text);
+    // Probe numstat (both paths) agrees with the FileChange counts.
+    let ns = numstat_of(&repo, &sha, &["new.txt", "old.txt"]);
+    let first = ns.split('\t').take(2).collect::<Vec<_>>();
+    assert_eq!(first, vec![fc.additions.unwrap().to_string(), fc.deletions.unwrap().to_string()]);
+}
+
+#[test]
+fn pure_rename_is_a_rename_not_an_add() {
+    let repo = TempRepo::new();
+    write(&repo, "old.txt", b"a\nb\nc\nd\ne\n");
+    commit_all(&repo, "base");
+    repo.git(&["mv", "old.txt", "new.txt"]);
+    let sha = commit_all(&repo, "mv");
+    let diff = file_diff(repo.path(), &sha, "new.txt").unwrap();
+    assert!(!diff.binary);
+    assert!(diff.text.contains("rename from old.txt"), "{}", diff.text);
+    assert!(diff.text.contains("rename to new.txt"), "{}", diff.text);
+    assert!(!diff.text.contains("new file mode"), "{}", diff.text);
+    assert!(!diff.text.contains("@@"), "{}", diff.text);
+}
+
+#[test]
+fn glob_characters_in_path_match_literally() {
+    let repo = TempRepo::new();
+    write(&repo, "a[1].txt", b"literal\n");
+    write(&repo, "a1.txt", b"other\n");
+    let sha = commit_all(&repo, "globs");
+    let diff = file_diff(repo.path(), &sha, "a[1].txt").unwrap();
+    assert!(diff.text.contains("+literal"), "{}", diff.text);
+    assert!(!diff.text.contains("a1.txt") && !diff.text.contains("+other"), "{}", diff.text);
+    let star = file_diff(repo.path(), &sha, "*").unwrap();
+    assert_eq!(star, kraken_lib::git::show::FileDiff { binary: false, text: String::new() });
+}
+
+#[test]
+fn path_not_in_commit_is_empty_text_not_error() {
+    let repo = TempRepo::new();
+    write(&repo, "a.txt", b"a\n");
+    let sha = commit_all(&repo, "one");
+    let diff = file_diff(repo.path(), &sha, "missing.txt").unwrap();
+    assert_eq!(diff.text, "");
+    assert!(!diff.binary);
+}
+
+#[test]
+fn user_config_cannot_alter_diff_text() {
+    let repo = TempRepo::new();
+    repo.git(&["config", "color.ui", "always"]);
+    repo.git(&["config", "diff.external", "echo EXT"]);
+    write(&repo, "a.txt", b"hello\n");
+    let sha = commit_all(&repo, "one");
+    let diff = file_diff(repo.path(), &sha, "a.txt").unwrap();
+    assert!(!diff.text.contains('\x1b') && !diff.text.contains("EXT"), "{:?}", diff.text);
+    assert!(diff.text.contains("+hello"));
 }
