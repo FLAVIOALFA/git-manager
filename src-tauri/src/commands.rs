@@ -3,15 +3,39 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 
 use crate::error::AppError;
+use crate::git::conflicts::{
+    ConflictFileDetail, ConflictState, abort_active_merge, complete_active_merge,
+    current_conflict_state, get_conflict_file_detail, resolve_conflict_binary as do_resolve_binary,
+    resolve_conflict_file as do_resolve_file,
+};
 use crate::git::ensure_repo;
+use crate::git::merge::{
+    MergeOutcome, MergeWorktreeSession, cleanup_worktree, merge_branches as do_merge_branches,
+    rebase_branches as do_rebase_branches,
+};
+use crate::git::ops::{self, CommitMessageParts, StashEntry};
+use crate::git::pr::{
+    self, CreatePrRequest, CreatePrResult, PrContext, ProviderTokens, PullRequestItem,
+};
 use crate::git::refs::{HeadState, RefInfo, RefKind, head_state, list_refs};
 use crate::git::run_git;
+use crate::git::runner::run_git_write;
 use crate::git::show::{CommitDetail, FileDiff, commit_detail, file_diff};
+use crate::git::stage::{self, WorkingTreeDetail};
 use crate::git::status::{WorkingStatus, working_tree_status};
 use crate::graph::session::{GraphPage, GraphSession};
+use crate::providers::clone::{CloneRepoRequest, CloneRepoResult, clone_repository as do_clone_repository};
+use crate::providers::github::{
+    DeviceFlowPollResult, DeviceFlowStart, GitHubProvider, RawDevicePoll, import_gh_cli_token,
+    poll_device_flow_raw, start_device_flow,
+};
+use crate::providers::{
+    GitProvider, ProviderAccount, ProviderManager, ProviderPreferences, ProviderSummary,
+    RemoteRepository, build_poll_result, open_external_url as do_open_external_url,
+};
 use crate::repo_store::RecentRepos;
 
 #[derive(Debug)]
@@ -23,11 +47,38 @@ pub struct ActiveRepo {
     pub graph_gen: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct UndoEntry {
+    pub label: String,
+    pub ref_name: String, // e.g. "refs/heads/main"
+    pub before_sha: String,
+    pub after_sha: String,
+    pub is_head_branch: bool,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct UndoState {
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub undo_label: Option<String>,
+    pub redo_label: Option<String>,
+}
+
 pub struct AppState {
     pub repo: Mutex<Option<ActiveRepo>>,
     pub recent: Mutex<RecentRepos>,
     /// Ticket counter for `open_repo`: only the open that STARTED last may commit.
     pub open_ticket: AtomicU64,
+    /// Active isolated worktree when a non-HEAD drag-and-drop merge/rebase has conflicts.
+    pub merge_session: Mutex<Option<MergeWorktreeSession>>,
+    /// Files initially reported as conflicted so we can show resolved vs unresolved cleanly.
+    pub conflict_files: Mutex<Vec<String>>,
+    /// Persisted PATs for GitHub / GitLab / Bitbucket.
+    pub tokens: Mutex<ProviderTokens>,
+    /// Extensible provider accounts + OS keyring token manager.
+    pub providers: Mutex<ProviderManager>,
+    pub undo_stack: Mutex<Vec<UndoEntry>>,
+    pub redo_stack: Mutex<Vec<UndoEntry>>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -151,6 +202,22 @@ pub async fn open_repo(state: State<'_, AppState>, path: String) -> Result<RepoI
         commit_open_if_latest(&state.open_ticket, ticket, &mut active, &mut recent, &info)
     };
     drop(old); // kills the old graph session's git child outside the lock
+    // Reset repo-scoped transient state (merge session, conflict list, undo/redo)
+    if let Ok(mut ms) = state.merge_session.lock() {
+        if let Some(prev) = ms.take() {
+            let repo_path = PathBuf::from(&info.path);
+            let _ = std::thread::spawn(move || cleanup_worktree(&repo_path, &prev.worktree_path));
+        }
+    }
+    if let Ok(mut cf) = state.conflict_files.lock() {
+        cf.clear();
+    }
+    if let Ok(mut u) = state.undo_stack.lock() {
+        u.clear();
+    }
+    if let Ok(mut r) = state.redo_stack.lock() {
+        r.clear();
+    }
     Ok(info)
 }
 
@@ -319,10 +386,822 @@ pub async fn get_graph(
     Ok(page)
 }
 
+/// Records a reversible ref movement onto the undo stack (clears redo).
+fn record_undo(state: &State<'_, AppState>, entry: UndoEntry) {
+    if entry.before_sha.is_empty() || entry.before_sha == entry.after_sha {
+        return;
+    }
+    if let Ok(mut u) = state.undo_stack.lock() {
+        u.push(entry);
+        if u.len() > 25 {
+            u.remove(0);
+        }
+    }
+    if let Ok(mut r) = state.redo_stack.lock() {
+        r.clear();
+    }
+}
+
+fn current_work_dir(state: &State<'_, AppState>) -> Result<PathBuf, AppError> {
+    if let Ok(ms) = state.merge_session.lock() {
+        if let Some(s) = ms.as_ref() {
+            return Ok(s.worktree_path.clone());
+        }
+    }
+    current_path(state)
+}
+
+#[tauri::command]
+pub async fn get_working_detail(state: State<'_, AppState>) -> Result<WorkingTreeDetail, AppError> {
+    let path = current_path(&state)?;
+    blocking(move || stage::working_tree_detail(&path)).await
+}
+
+#[tauri::command]
+pub async fn get_working_diff(
+    state: State<'_, AppState>,
+    path: String,
+    staged: bool,
+    is_untracked: bool,
+) -> Result<FileDiff, AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || stage::working_file_diff(&repo, &path, staged, is_untracked)).await
+}
+
+#[tauri::command]
+pub async fn stage_file(state: State<'_, AppState>, path: String) -> Result<(), AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || stage::stage_file(&repo, &path)).await
+}
+
+#[tauri::command]
+pub async fn stage_all(state: State<'_, AppState>) -> Result<(), AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || stage::stage_all(&repo)).await
+}
+
+#[tauri::command]
+pub async fn unstage_file(state: State<'_, AppState>, path: String) -> Result<(), AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || stage::unstage_file(&repo, &path)).await
+}
+
+#[tauri::command]
+pub async fn unstage_all(state: State<'_, AppState>) -> Result<(), AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || stage::unstage_all(&repo)).await
+}
+
+#[tauri::command]
+pub async fn discard_file(
+    state: State<'_, AppState>,
+    path: String,
+    is_untracked: bool,
+) -> Result<(), AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || stage::discard_file(&repo, &path, is_untracked)).await
+}
+
+#[tauri::command]
+pub async fn apply_hunk(
+    state: State<'_, AppState>,
+    patch: String,
+    reverse: bool,
+) -> Result<(), AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || stage::apply_hunk(&repo, &patch, reverse)).await
+}
+
+#[tauri::command]
+pub async fn discard_hunk(state: State<'_, AppState>, patch: String) -> Result<(), AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || stage::discard_hunk(&repo, &patch)).await
+}
+
+#[tauri::command]
+pub async fn commit_changes(
+    state: State<'_, AppState>,
+    summary: String,
+    description: String,
+    amend: bool,
+) -> Result<String, AppError> {
+    let repo = current_path(&state)?;
+    let repo_for_before = repo.clone();
+    let before = blocking(move || {
+        let head = head_state(&repo_for_before)?;
+        Ok((head.branch, head.sha.unwrap_or_default()))
+    })
+    .await?;
+
+    let sha = blocking(move || stage::commit_changes(&repo, &summary, &description, amend)).await?;
+    if let (Some(branch), before_sha) = before {
+        record_undo(
+            &state,
+            UndoEntry {
+                label: if amend { "Amend commit".into() } else { "Commit".into() },
+                ref_name: format!("refs/heads/{branch}"),
+                before_sha,
+                after_sha: sha.clone(),
+                is_head_branch: true,
+            },
+        );
+    }
+    Ok(sha)
+}
+
+#[tauri::command]
+pub async fn get_last_commit_message(
+    state: State<'_, AppState>,
+) -> Result<CommitMessageParts, AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || ops::get_last_commit_message(&repo)).await
+}
+
+#[tauri::command]
+pub async fn checkout_branch(
+    state: State<'_, AppState>,
+    name: String,
+    is_remote: bool,
+) -> Result<(), AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || ops::checkout_branch(&repo, &name, is_remote)).await
+}
+
+#[tauri::command]
+pub async fn create_branch(
+    state: State<'_, AppState>,
+    name: String,
+    start_point: Option<String>,
+    checkout: bool,
+) -> Result<(), AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || ops::create_branch(&repo, &name, start_point.as_deref(), checkout)).await
+}
+
+#[tauri::command]
+pub async fn delete_branch(
+    state: State<'_, AppState>,
+    name: String,
+    force: bool,
+) -> Result<(), AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || ops::delete_branch(&repo, &name, force)).await
+}
+
+#[tauri::command]
+pub async fn rename_branch(
+    state: State<'_, AppState>,
+    old_name: String,
+    new_name: String,
+) -> Result<(), AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || ops::rename_branch(&repo, &old_name, &new_name)).await
+}
+
+#[tauri::command]
+pub async fn fetch_all(state: State<'_, AppState>) -> Result<String, AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || ops::fetch_all(&repo)).await
+}
+
+#[tauri::command]
+pub async fn pull_current(
+    state: State<'_, AppState>,
+    rebase: Option<bool>,
+) -> Result<String, AppError> {
+    let repo = current_path(&state)?;
+    let use_rebase = rebase.unwrap_or(false);
+    blocking(move || ops::pull_current(&repo, use_rebase)).await
+}
+
+#[tauri::command]
+pub async fn pull_branch(state: State<'_, AppState>, branch: String) -> Result<String, AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || ops::pull_branch(&repo, &branch)).await
+}
+
+#[tauri::command]
+pub async fn push_current(
+    state: State<'_, AppState>,
+    force_with_lease: bool,
+) -> Result<String, AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || ops::push_current(&repo, force_with_lease)).await
+}
+
+#[tauri::command]
+pub async fn list_stashes(state: State<'_, AppState>) -> Result<Vec<StashEntry>, AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || ops::list_stashes(&repo)).await
+}
+
+#[tauri::command]
+pub async fn stash_save(
+    state: State<'_, AppState>,
+    message: Option<String>,
+) -> Result<(), AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || ops::stash_save(&repo, message.as_deref())).await
+}
+
+#[tauri::command]
+pub async fn stash_pop(
+    state: State<'_, AppState>,
+    index: Option<usize>,
+) -> Result<(), AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || ops::stash_pop(&repo, index)).await
+}
+
+#[tauri::command]
+pub async fn stash_apply(state: State<'_, AppState>, index: usize) -> Result<(), AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || ops::stash_apply(&repo, index)).await
+}
+
+#[tauri::command]
+pub async fn stash_drop(state: State<'_, AppState>, index: usize) -> Result<(), AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || ops::stash_drop(&repo, index)).await
+}
+
+#[tauri::command]
+pub async fn reset_branch(
+    state: State<'_, AppState>,
+    target: String,
+    mode: String,
+) -> Result<(), AppError> {
+    let repo = current_path(&state)?;
+    let repo_before = repo.clone();
+    let before = blocking(move || {
+        let head = head_state(&repo_before)?;
+        Ok((head.branch, head.sha.unwrap_or_default()))
+    })
+    .await?;
+    let repo_after = repo.clone();
+    blocking(move || ops::reset_branch(&repo, &target, &mode)).await?;
+    let after_sha = blocking(move || Ok(run_git(&repo_after, &["rev-parse", "HEAD"])?.trim().to_string())).await?;
+    if let (Some(branch), before_sha) = before {
+        record_undo(
+            &state,
+            UndoEntry {
+                label: "Reset".into(),
+                ref_name: format!("refs/heads/{branch}"),
+                before_sha,
+                after_sha,
+                is_head_branch: true,
+            },
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cherry_pick(state: State<'_, AppState>, sha: String) -> Result<(), AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || ops::cherry_pick(&repo, &sha)).await
+}
+
+#[tauri::command]
+pub async fn revert_commit(state: State<'_, AppState>, sha: String) -> Result<(), AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || ops::revert_commit(&repo, &sha)).await
+}
+
+#[tauri::command]
+pub async fn create_tag(
+    state: State<'_, AppState>,
+    name: String,
+    target: String,
+) -> Result<(), AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || ops::create_tag(&repo, &name, &target)).await
+}
+
+#[tauri::command]
+pub async fn delete_tag(state: State<'_, AppState>, name: String) -> Result<(), AppError> {
+    let repo = current_path(&state)?;
+    blocking(move || ops::delete_tag(&repo, &name)).await
+}
+
+#[tauri::command]
+pub async fn merge_branches(
+    state: State<'_, AppState>,
+    source: String,
+    target: String,
+) -> Result<MergeOutcome, AppError> {
+    let repo = current_path(&state)?;
+    // Clean up any stale worktree session first
+    let prev_session = state.merge_session.lock().map_err(lock_err)?.take();
+    if let Some(prev) = prev_session {
+        let r = repo.clone();
+        let _ = blocking(move || {
+            cleanup_worktree(&r, &prev.worktree_path);
+            Ok(())
+        })
+        .await;
+    }
+
+    let repo_before = repo.clone();
+    let target_for_before = target.clone();
+    let before_sha = blocking(move || {
+        let sha = run_git(&repo_before, &["rev-parse", "--verify", &format!("refs/heads/{target_for_before}")])
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        Ok(sha)
+    })
+    .await?;
+
+    let src = source.clone();
+    let tgt = target.clone();
+    let (outcome, session) = blocking(move || do_merge_branches(&repo, &src, &tgt)).await?;
+
+    match &outcome {
+        MergeOutcome::Merged { commit_sha, target_branch, source_branch, used_worktree, .. } => {
+            if let Ok(mut cf) = state.conflict_files.lock() {
+                cf.clear();
+            }
+            record_undo(
+                &state,
+                UndoEntry {
+                    label: format!("Merge {source_branch} into {target_branch}"),
+                    ref_name: format!("refs/heads/{target_branch}"),
+                    before_sha,
+                    after_sha: commit_sha.clone(),
+                    is_head_branch: !used_worktree,
+                },
+            );
+        }
+        MergeOutcome::Conflicts { files, .. } => {
+            if let Ok(mut cf) = state.conflict_files.lock() {
+                *cf = files.clone();
+            }
+            if let Some(s) = session {
+                if let Ok(mut ms) = state.merge_session.lock() {
+                    *ms = Some(s);
+                }
+            }
+        }
+    }
+
+    Ok(outcome)
+}
+
+#[tauri::command]
+pub async fn rebase_branches(
+    state: State<'_, AppState>,
+    source: String,
+    onto: String,
+) -> Result<MergeOutcome, AppError> {
+    let repo = current_path(&state)?;
+    let prev_session = state.merge_session.lock().map_err(lock_err)?.take();
+    if let Some(prev) = prev_session {
+        let r = repo.clone();
+        let _ = blocking(move || {
+            cleanup_worktree(&r, &prev.worktree_path);
+            Ok(())
+        })
+        .await;
+    }
+
+    let (outcome, session) = blocking(move || do_rebase_branches(&repo, &source, &onto)).await?;
+    if let MergeOutcome::Conflicts { files, .. } = &outcome {
+        if let Ok(mut cf) = state.conflict_files.lock() {
+            *cf = files.clone();
+        }
+        if let Some(s) = session {
+            if let Ok(mut ms) = state.merge_session.lock() {
+                *ms = Some(s);
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+#[tauri::command]
+pub async fn get_conflict_state(state: State<'_, AppState>) -> Result<ConflictState, AppError> {
+    let repo = current_path(&state)?;
+    let session = state.merge_session.lock().map_err(lock_err)?.clone();
+    let tracked = state.conflict_files.lock().map_err(lock_err)?.clone();
+    blocking(move || current_conflict_state(&repo, session.as_ref(), &tracked)).await
+}
+
+#[tauri::command]
+pub async fn get_conflict_file(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<ConflictFileDetail, AppError> {
+    let work_dir = current_work_dir(&state)?;
+    blocking(move || get_conflict_file_detail(&work_dir, &path)).await
+}
+
+#[tauri::command]
+pub async fn resolve_conflict_file(
+    state: State<'_, AppState>,
+    path: String,
+    content: String,
+) -> Result<(), AppError> {
+    let work_dir = current_work_dir(&state)?;
+    blocking(move || do_resolve_file(&work_dir, &path, &content)).await
+}
+
+#[tauri::command]
+pub async fn resolve_conflict_binary(
+    state: State<'_, AppState>,
+    path: String,
+    side: String,
+) -> Result<(), AppError> {
+    let work_dir = current_work_dir(&state)?;
+    blocking(move || do_resolve_binary(&work_dir, &path, &side)).await
+}
+
+#[tauri::command]
+pub async fn complete_merge(
+    state: State<'_, AppState>,
+    commit_message: Option<String>,
+) -> Result<String, AppError> {
+    let repo = current_path(&state)?;
+    let session = state.merge_session.lock().map_err(lock_err)?.clone();
+    let res = blocking(move || complete_active_merge(&repo, session, commit_message.as_deref())).await;
+    if res.is_ok() {
+        if let Ok(mut ms) = state.merge_session.lock() {
+            *ms = None;
+        }
+        if let Ok(mut cf) = state.conflict_files.lock() {
+            cf.clear();
+        }
+    }
+    res
+}
+
+#[tauri::command]
+pub async fn abort_merge(state: State<'_, AppState>) -> Result<(), AppError> {
+    let repo = current_path(&state)?;
+    let session = state.merge_session.lock().map_err(lock_err)?.take();
+    if let Ok(mut cf) = state.conflict_files.lock() {
+        cf.clear();
+    }
+    blocking(move || abort_active_merge(&repo, session)).await
+}
+
+fn effective_tokens(state: &State<'_, AppState>) -> Result<ProviderTokens, AppError> {
+    let mut tokens = state.tokens.lock().map_err(lock_err)?.clone();
+    if let Ok(mgr) = state.providers.lock() {
+        if let Some(gh_tok) = mgr.get_token("github") {
+            tokens.github = Some(gh_tok);
+        }
+    }
+    Ok(tokens)
+}
+
+#[tauri::command]
+pub async fn get_pr_context(state: State<'_, AppState>) -> Result<PrContext, AppError> {
+    let repo = current_path(&state)?;
+    let tokens = effective_tokens(&state)?;
+    blocking(move || Ok(pr::get_pr_context(&repo, &tokens))).await
+}
+
+#[tauri::command]
+pub async fn list_pull_requests(
+    state: State<'_, AppState>,
+) -> Result<Vec<PullRequestItem>, AppError> {
+    let repo = current_path(&state)?;
+    let tokens = effective_tokens(&state)?;
+    blocking(move || pr::list_pull_requests(&repo, &tokens)).await
+}
+
+#[tauri::command]
+pub async fn create_pull_request(
+    state: State<'_, AppState>,
+    request: CreatePrRequest,
+) -> Result<CreatePrResult, AppError> {
+    let repo = current_path(&state)?;
+    let tokens = effective_tokens(&state)?;
+    blocking(move || pr::create_pull_request(&repo, &request, &tokens)).await
+}
+
+#[tauri::command]
+pub fn save_provider_token(
+    state: State<'_, AppState>,
+    provider: String,
+    token: Option<String>,
+) -> Result<(), AppError> {
+    let mut tokens = state.tokens.lock().map_err(lock_err)?;
+    tokens.set_token(&provider, token);
+    tokens.save()
+}
+
+#[tauri::command]
+pub async fn list_providers(state: State<'_, AppState>) -> Result<Vec<ProviderSummary>, AppError> {
+    // Snapshot keyring/config state quickly, then check gh CLI off the main thread.
+    let (gh_token_present, gh_account, cid_info) = {
+        let mgr = state.providers.lock().map_err(lock_err)?;
+        (
+            mgr.get_token("github").is_some(),
+            mgr.get_account("github"),
+            mgr.resolve_github_client_id(None),
+        )
+    };
+    blocking(move || {
+        let (gh_avail, gh_auth, gh_user) = crate::providers::github::check_gh_cli_status();
+        let github = ProviderSummary {
+            id: "github".into(),
+            name: "GitHub".into(),
+            supported: true,
+            connected: gh_token_present && gh_account.is_some(),
+            account: if gh_token_present { gh_account } else { None },
+            gh_cli_available: gh_avail,
+            gh_cli_authenticated: gh_auth,
+            gh_cli_user: gh_user,
+            has_oauth_client_id: cid_info.is_some(),
+            oauth_client_id_source: cid_info.map(|(_, src)| src.to_string()),
+        };
+        let gitlab = ProviderSummary {
+            id: "gitlab".into(),
+            name: "GitLab".into(),
+            supported: false,
+            connected: false,
+            account: None,
+            gh_cli_available: false,
+            gh_cli_authenticated: false,
+            gh_cli_user: None,
+            has_oauth_client_id: false,
+            oauth_client_id_source: None,
+        };
+        let bitbucket = ProviderSummary {
+            id: "bitbucket".into(),
+            name: "Bitbucket".into(),
+            supported: false,
+            connected: false,
+            account: None,
+            gh_cli_available: false,
+            gh_cli_authenticated: false,
+            gh_cli_user: None,
+            has_oauth_client_id: false,
+            oauth_client_id_source: None,
+        };
+        Ok(vec![github, gitlab, bitbucket])
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn get_provider_preferences(state: State<'_, AppState>) -> Result<ProviderPreferences, AppError> {
+    let mgr = state.providers.lock().map_err(lock_err)?;
+    Ok(mgr.preferences())
+}
+
+#[tauri::command]
+pub fn set_github_client_id(
+    state: State<'_, AppState>,
+    client_id: Option<String>,
+) -> Result<(), AppError> {
+    let mut mgr = state.providers.lock().map_err(lock_err)?;
+    mgr.set_github_client_id(client_id)
+}
+
+#[tauri::command]
+pub fn set_clone_preferences(
+    state: State<'_, AppState>,
+    default_clone_dir: Option<String>,
+    preferred_protocol: Option<String>,
+) -> Result<(), AppError> {
+    let mut mgr = state.providers.lock().map_err(lock_err)?;
+    mgr.set_clone_preferences(default_clone_dir, preferred_protocol)
+}
+
+#[tauri::command]
+pub async fn connect_provider_pat(
+    state: State<'_, AppState>,
+    provider: String,
+    token: String,
+) -> Result<ProviderAccount, AppError> {
+    if provider != "github" {
+        return Err(AppError::GitFailed {
+            stderr: format!("Provider '{provider}' is not supported yet."),
+        });
+    }
+    let clean_token = token.trim().to_string();
+    let tok_for_api = clean_token.clone();
+    let account = blocking(move || GitHubProvider.validate_token(&tok_for_api, "pat")).await?;
+
+    let mut mgr = state.providers.lock().map_err(lock_err)?;
+    mgr.save_connected_account(&provider, &clean_token, account)
+}
+
+#[tauri::command]
+pub async fn connect_github_gh_cli(state: State<'_, AppState>) -> Result<ProviderAccount, AppError> {
+    let (token, account) = blocking(import_gh_cli_token).await?;
+    let mut mgr = state.providers.lock().map_err(lock_err)?;
+    mgr.save_connected_account("github", &token, account)
+}
+
+#[tauri::command]
+pub async fn start_github_device_flow(
+    state: State<'_, AppState>,
+    client_id: Option<String>,
+) -> Result<DeviceFlowStart, AppError> {
+    let resolved_cid = {
+        let mut mgr = state.providers.lock().map_err(lock_err)?;
+        if let Some(ref cid) = client_id {
+            if !cid.trim().is_empty() {
+                let _ = mgr.set_github_client_id(Some(cid.trim().to_string()));
+            }
+        }
+        mgr.resolve_github_client_id(client_id.as_deref())
+            .map(|(id, _)| id)
+            .ok_or_else(|| AppError::GitFailed {
+                stderr: format!(
+                    "No GitHub OAuth Client ID configured. Enter one below or set {}.",
+                    crate::providers::GITHUB_CLIENT_ID_ENV
+                ),
+            })?
+    };
+
+    blocking(move || start_device_flow(&resolved_cid)).await
+}
+
+#[tauri::command]
+pub async fn poll_github_device_flow(
+    state: State<'_, AppState>,
+    device_code: String,
+    client_id: Option<String>,
+) -> Result<DeviceFlowPollResult, AppError> {
+    let resolved_cid = {
+        let mgr = state.providers.lock().map_err(lock_err)?;
+        mgr.resolve_github_client_id(client_id.as_deref())
+            .map(|(id, _)| id)
+            .ok_or_else(|| AppError::GitFailed {
+                stderr: "GitHub OAuth Client ID is missing.".into(),
+            })?
+    };
+
+    let outcome = blocking(move || poll_device_flow_raw(&resolved_cid, &device_code)).await?;
+    match outcome {
+        RawDevicePoll::Pending => Ok(build_poll_result("pending", None, None, None)),
+        RawDevicePoll::SlowDown(interval) => Ok(build_poll_result("slow_down", Some(interval), None, None)),
+        RawDevicePoll::Expired => Ok(build_poll_result(
+            "expired",
+            None,
+            None,
+            Some("Device code expired. Start again to get a new code.".into()),
+        )),
+        RawDevicePoll::Denied => Ok(build_poll_result(
+            "denied",
+            None,
+            None,
+            Some("Authorization was cancelled in GitHub.".into()),
+        )),
+        RawDevicePoll::Error(msg) => Ok(build_poll_result("error", None, None, Some(msg))),
+        RawDevicePoll::Authorized(access_token) => {
+            let tok_for_api = access_token.clone();
+            let account = blocking(move || GitHubProvider.validate_token(&tok_for_api, "oauth_device")).await?;
+            let saved = {
+                let mut mgr = state.providers.lock().map_err(lock_err)?;
+                mgr.save_connected_account("github", &access_token, account)?
+            };
+            Ok(build_poll_result("authorized", None, Some(saved), None))
+        }
+    }
+}
+
+#[tauri::command]
+pub fn disconnect_provider(state: State<'_, AppState>, provider: String) -> Result<(), AppError> {
+    {
+        let mut mgr = state.providers.lock().map_err(lock_err)?;
+        mgr.disconnect(&provider)?;
+    }
+    if provider == "github" {
+        if let Ok(mut tokens) = state.tokens.lock() {
+            tokens.set_token("github", None);
+            let _ = tokens.save();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn list_provider_repos(
+    state: State<'_, AppState>,
+    provider: String,
+) -> Result<Vec<RemoteRepository>, AppError> {
+    if provider != "github" {
+        return Err(AppError::GitFailed {
+            stderr: format!("Provider '{provider}' is not supported yet."),
+        });
+    }
+    let (token, viewer_login) = {
+        let mgr = state.providers.lock().map_err(lock_err)?;
+        let tok = mgr.get_token("github").ok_or_else(|| AppError::GitFailed {
+            stderr: "GitHub is not connected. Connect your account first.".into(),
+        })?;
+        let login = mgr.get_account("github").map(|a| a.username);
+        (tok, login)
+    };
+    blocking(move || GitHubProvider.list_repositories(&token, viewer_login.as_deref())).await
+}
+
+#[tauri::command]
+pub async fn clone_repository(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    request: CloneRepoRequest,
+) -> Result<CloneRepoResult, AppError> {
+    let github_token = {
+        let mgr = state.providers.lock().map_err(lock_err)?;
+        mgr.get_token("github")
+    };
+    let dest_parent = request.destination_parent.clone();
+    let app_for_progress = app.clone();
+    let result = blocking(move || {
+        do_clone_repository(&request, github_token.as_deref(), |line| {
+            let _ = app_for_progress.emit("clone-progress", line);
+        })
+    })
+    .await?;
+
+    if let Ok(mut mgr) = state.providers.lock() {
+        let _ = mgr.set_clone_preferences(Some(dest_parent), None);
+    }
+
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), AppError> {
+    do_open_external_url(&url)
+}
+
+#[tauri::command]
+pub fn get_undo_state(state: State<'_, AppState>) -> Result<UndoState, AppError> {
+    let u = state.undo_stack.lock().map_err(lock_err)?;
+    let r = state.redo_stack.lock().map_err(lock_err)?;
+    Ok(UndoState {
+        can_undo: !u.is_empty(),
+        can_redo: !r.is_empty(),
+        undo_label: u.last().map(|e| e.label.clone()),
+        redo_label: r.last().map(|e| e.label.clone()),
+    })
+}
+
+#[tauri::command]
+pub async fn undo_action(state: State<'_, AppState>) -> Result<String, AppError> {
+    let repo = current_path(&state)?;
+    let entry = state.undo_stack.lock().map_err(lock_err)?.pop().ok_or_else(|| AppError::GitFailed {
+        stderr: "Nothing to undo".into(),
+    })?;
+    let e_clone = entry.clone();
+    blocking(move || {
+        if e_clone.is_head_branch {
+            run_git_write(&repo, &["reset", "--mixed", &e_clone.before_sha])?;
+        } else {
+            run_git_write(&repo, &["update-ref", &e_clone.ref_name, &e_clone.before_sha])?;
+        }
+        Ok(())
+    })
+    .await?;
+    let label = entry.label.clone();
+    if let Ok(mut r) = state.redo_stack.lock() {
+        r.push(entry);
+    }
+    Ok(label)
+}
+
+#[tauri::command]
+pub async fn redo_action(state: State<'_, AppState>) -> Result<String, AppError> {
+    let repo = current_path(&state)?;
+    let entry = state.redo_stack.lock().map_err(lock_err)?.pop().ok_or_else(|| AppError::GitFailed {
+        stderr: "Nothing to redo".into(),
+    })?;
+    let e_clone = entry.clone();
+    blocking(move || {
+        if e_clone.is_head_branch {
+            run_git_write(&repo, &["reset", "--mixed", &e_clone.after_sha])?;
+        } else {
+            run_git_write(&repo, &["update-ref", &e_clone.ref_name, &e_clone.after_sha])?;
+        }
+        Ok(())
+    })
+    .await?;
+    let label = entry.label.clone();
+    if let Ok(mut u) = state.undo_stack.lock() {
+        u.push(entry);
+    }
+    Ok(label)
+}
+
 /// Builds the managed state, loading recents from the app data dir.
 pub fn build_state(app: &tauri::App) -> AppState {
     let dir = app.path().app_data_dir().unwrap_or_else(|_| PathBuf::from("."));
-    AppState { repo: Mutex::new(None), recent: Mutex::new(RecentRepos::load(&dir)),
+    AppState {
+        repo: Mutex::new(None),
+        recent: Mutex::new(RecentRepos::load(&dir)),
         open_ticket: AtomicU64::new(0),
+        merge_session: Mutex::new(None),
+        conflict_files: Mutex::new(Vec::new()),
+        tokens: Mutex::new(ProviderTokens::load(&dir)),
+        providers: Mutex::new(ProviderManager::load(&dir)),
+        undo_stack: Mutex::new(Vec::new()),
+        redo_stack: Mutex::new(Vec::new()),
     }
 }

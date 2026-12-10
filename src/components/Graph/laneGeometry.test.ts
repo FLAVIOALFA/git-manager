@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { GraphRow } from "../../api/types";
-import { LANE_WIDTH, ROW_HEIGHT, laneX, paletteColor, rowPaths } from "./laneGeometry";
+import {
+  GRAPH_STROKE_WIDTH,
+  LANE_WIDTH,
+  ROW_HEIGHT,
+  laneX,
+  paletteColor,
+  rowPaths,
+} from "./laneGeometry";
 
 const base: GraphRow = {
   sha: "a", lane: 0, color: 0, incoming: [], outgoing: [], through: [], is_merge: false,
@@ -8,10 +15,11 @@ const base: GraphRow = {
 
 describe("laneGeometry", () => {
   it("constants and laneX", () => {
-    expect(ROW_HEIGHT).toBe(28);
-    expect(LANE_WIDTH).toBe(18);
-    expect(laneX(0)).toBe(9);
-    expect(laneX(2)).toBe(45);
+    expect(ROW_HEIGHT).toBe(38);
+    expect(LANE_WIDTH).toBe(26);
+    expect(GRAPH_STROKE_WIDTH).toBe(1.5);
+    expect(laneX(0)).toBe(13);
+    expect(laneX(2)).toBe(65);
   });
 
   it("paletteColor wraps modulo 8 and is stable", () => {
@@ -24,19 +32,19 @@ describe("laneGeometry", () => {
       ...base, color: 3, incoming: [{ lane: 0, color: 3 }], outgoing: [{ lane: 0, color: 3 }],
     });
     expect(paths).toEqual([
-      { d: "M 9 0 L 9 14", color: paletteColor(3) },
-      { d: "M 9 14 L 9 28", color: paletteColor(3) },
+      { d: "M 13 0 L 13 19", color: paletteColor(3), kind: "incoming", lane: 0 },
+      { d: "M 13 19 L 13 38", color: paletteColor(3), kind: "outgoing", lane: 0 },
     ]);
   });
 
   it("through lanes are full-height verticals with their own color", () => {
     const paths = rowPaths({ ...base, through: [{ lane: 2, color: 5 }] });
-    expect(paths).toEqual([{ d: "M 45 0 L 45 28", color: paletteColor(5) }]);
+    expect(paths).toEqual([{ d: "M 65 0 L 65 38", color: paletteColor(5), kind: "through", lane: 2 }]);
   });
 
   it("incoming from another lane is a curve to the node", () => {
     const [p] = rowPaths({ ...base, lane: 0, incoming: [{ lane: 1, color: 2 }] });
-    expect(p).toEqual({ d: "M 27 0 C 27 5, 9 9, 9 14", color: paletteColor(2) });
+    expect(p).toEqual({ d: "M 39 0 C 39 9, 13 10, 13 19", color: paletteColor(2), kind: "incoming", lane: 1 });
   });
 
   it("merge row: one path per outgoing, colored by the LaneRef", () => {
@@ -45,8 +53,8 @@ describe("laneGeometry", () => {
       outgoing: [{ lane: 0, color: 0 }, { lane: 1, color: 4 }],
     });
     expect(paths).toEqual([
-      { d: "M 9 14 L 9 28", color: paletteColor(0) },
-      { d: "M 9 14 C 9 19, 27 23, 27 28", color: paletteColor(4) },
+      { d: "M 13 19 L 13 38", color: paletteColor(0), kind: "outgoing", lane: 0 },
+      { d: "M 13 19 C 13 28, 39 29, 39 38", color: paletteColor(4), kind: "outgoing", lane: 1 },
     ]);
   });
 
@@ -57,7 +65,7 @@ describe("laneGeometry", () => {
       outgoing: [{ lane: 0, color: 0 }, { lane: 1, color: 4 }],
     });
     expect(paths).toHaveLength(3);
-    expect(paths).toContainEqual({ d: "M 27 0 L 27 28", color: paletteColor(4) });
-    expect(paths).toContainEqual({ d: "M 9 14 C 9 19, 27 23, 27 28", color: paletteColor(4) });
+    expect(paths).toContainEqual({ d: "M 39 0 L 39 38", color: paletteColor(4), kind: "through", lane: 1 });
+    expect(paths).toContainEqual({ d: "M 13 19 C 13 28, 39 29, 39 38", color: paletteColor(4), kind: "outgoing", lane: 1 });
   });
 });

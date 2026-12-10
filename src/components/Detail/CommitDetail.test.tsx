@@ -46,7 +46,7 @@ describe("CommitDetail", () => {
 
   it("shows empty state when nothing is selected", () => {
     render(<CommitDetail />);
-    expect(screen.getByText("Selecciona un commit")).toBeInTheDocument();
+    expect(screen.getByText("Select a commit or // WIP")).toBeInTheDocument();
   });
 
   it("lists files with status, counts, em dash for binary, and rename arrow", async () => {
@@ -91,7 +91,7 @@ describe("CommitDetail", () => {
     const user = userEvent.setup();
     const spy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
     render(<CommitDetail />);
-    await user.click(await screen.findByRole("button", { name: /Copiar sha/ }));
+    await user.click(await screen.findByRole("button", { name: /Copy SHA/ }));
     expect(spy).toHaveBeenCalledWith(SHA_A);
   });
 
@@ -107,9 +107,9 @@ describe("CommitDetail", () => {
     render(<CommitDetail />);
     await user.click(await screen.findByText("a.txt"));
     expect(api.getDiff).toHaveBeenCalledWith(SHA_A, "a.txt");
-    expect(await screen.findByText("+hello")).toHaveClass("diff-add");
+    expect((await screen.findByText("hello")).closest(".diff-line")).toHaveClass("diff-add");
     await user.click(screen.getByText("a.txt"));
-    expect(screen.queryByText("+hello")).not.toBeInTheDocument();
+    expect(screen.queryByText("hello")).not.toBeInTheDocument();
   });
 
   it("ignores a stale response (A resolves after B)", async () => {

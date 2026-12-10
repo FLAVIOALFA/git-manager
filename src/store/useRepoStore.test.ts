@@ -175,3 +175,87 @@ describe("error codes", () => {
     expect(useRepoStore.getState().errorCode).toBeNull();
   });
 });
+
+describe("autoFetch", () => {
+  it("fetches origin silently, refreshes repo, and records lastFetchedAt", async () => {
+    await open();
+    m.fetchAll.mockResolvedValue("ok");
+    m.getHead.mockResolvedValue({ branch: "main", sha: "a" });
+    m.getWorkingDetail.mockResolvedValue({
+      unstaged: [],
+      staged: [],
+      conflicted: [],
+      ahead: 0,
+      behind: 1,
+      merge_in_progress: false,
+      rebase_in_progress: false,
+      cherry_pick_in_progress: false,
+    });
+    m.listStashes.mockResolvedValue([]);
+    m.getConflictState.mockResolvedValue({
+      active: false,
+      mode: "none",
+      source_label: "",
+      target_label: "",
+      used_worktree: false,
+      files: [],
+    });
+    m.getUndoState.mockResolvedValue({
+      can_undo: false,
+      can_redo: false,
+      undo_label: null,
+      redo_label: null,
+    });
+    m.getGraph.mockResolvedValueOnce(page(["c1", "c2", "c3"], true));
+
+    const ok = await useRepoStore.getState().autoFetch();
+    expect(ok).toBe(true);
+    expect(m.fetchAll).toHaveBeenCalledTimes(1);
+    const s = useRepoStore.getState();
+    expect(s.busyAction).toBeNull();
+    expect(s.autoFetching).toBe(false);
+    expect(s.lastFetchedAt).not.toBeNull();
+    expect(s.rows).toHaveLength(3);
+  });
+
+  it("skips when another git action or conflict resolution is active", async () => {
+    await open();
+    useRepoStore.setState({ busyAction: "Pushing…" });
+    expect(await useRepoStore.getState().autoFetch()).toBe(false);
+    expect(m.fetchAll).not.toHaveBeenCalled();
+
+    useRepoStore.setState({
+      busyAction: null,
+      conflictState: {
+        active: true,
+        mode: "merge",
+        source_label: "feat",
+        target_label: "main",
+        used_worktree: false,
+        files: [],
+      },
+    });
+    expect(await useRepoStore.getState().autoFetch()).toBe(false);
+    expect(m.fetchAll).not.toHaveBeenCalled();
+  });
+
+  it("swallows background fetch errors without polluting error state or toasts", async () => {
+    await open();
+    m.fetchAll.mockRejectedValue(new Error("network offline"));
+    const ok = await useRepoStore.getState().autoFetch();
+    expect(ok).toBe(false);
+    expect(useRepoStore.getState().error).toBeNull();
+    expect(useRepoStore.getState().toasts).toHaveLength(0);
+    expect(useRepoStore.getState().autoFetching).toBe(false);
+  });
+
+  it("persists autoFetchIntervalSec to localStorage", () => {
+    useRepoStore.getState().setAutoFetchIntervalSec(300);
+    expect(useRepoStore.getState().autoFetchIntervalSec).toBe(300);
+    expect(window.localStorage.getItem("kraken-clone:auto-fetch-interval-sec:v1")).toBe("300");
+
+    useRepoStore.getState().setAutoFetchIntervalSec(0);
+    expect(useRepoStore.getState().autoFetchIntervalSec).toBe(0);
+    expect(window.localStorage.getItem("kraken-clone:auto-fetch-interval-sec:v1")).toBe("0");
+  });
+});

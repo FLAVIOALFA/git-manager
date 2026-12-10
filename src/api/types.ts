@@ -81,6 +81,233 @@ export interface WorkingStatus {
   deleted: number;
 }
 
+export interface WorkingFile {
+  path: string;
+  old_path: string | null;
+  status: string;
+  is_untracked: boolean;
+}
+
+export interface WorkingTreeDetail {
+  unstaged: WorkingFile[];
+  staged: WorkingFile[];
+  conflicted: WorkingFile[];
+  ahead: number;
+  behind: number;
+  merge_in_progress: boolean;
+  rebase_in_progress: boolean;
+  cherry_pick_in_progress: boolean;
+}
+
+export interface StashEntry {
+  index: number;
+  sha: string;
+  message: string;
+  date: string;
+}
+
+export interface CommitMessageParts {
+  summary: string;
+  description: string;
+}
+
+export type MergeOutcome =
+  | {
+      status: "merged";
+      commit_sha: string;
+      target_branch: string;
+      source_branch: string;
+      fast_forward: boolean;
+      used_worktree: boolean;
+    }
+  | {
+      status: "conflicts";
+      source_branch: string;
+      target_branch: string;
+      files: string[];
+      used_worktree: boolean;
+    };
+
+export interface ConflictFileEntry {
+  path: string;
+  resolved: boolean;
+}
+
+export interface ConflictState {
+  active: boolean;
+  mode: string;
+  source_label: string;
+  target_label: string;
+  used_worktree: boolean;
+  files: ConflictFileEntry[];
+}
+
+export type ConflictSegment =
+  | { kind: "common"; lines: string[] }
+  | {
+      kind: "conflict";
+      id: number;
+      ours: string[];
+      base: string[] | null;
+      theirs: string[];
+      ours_label: string;
+      theirs_label: string;
+    };
+
+export interface ConflictFileDetail {
+  path: string;
+  ours_text: string;
+  theirs_text: string;
+  base_text: string;
+  working_text: string;
+  segments: ConflictSegment[];
+  conflict_count: number;
+  is_binary: boolean;
+}
+
+export interface RemoteRepoInfo {
+  remote_name: string;
+  provider: string;
+  full_name: string;
+  url: string;
+}
+
+export interface PrTemplate {
+  name: string;
+  path: string;
+  content: string;
+}
+
+export interface ConfiguredTokens {
+  github: boolean;
+  gitlab: boolean;
+  bitbucket: boolean;
+}
+
+export interface PrContext {
+  remotes: RemoteRepoInfo[];
+  detected_provider: string;
+  templates: PrTemplate[];
+  gh_available: boolean;
+  gh_authenticated: boolean;
+  gh_user: string | null;
+  configured_tokens: ConfiguredTokens;
+}
+
+export interface PullRequestItem {
+  number: number;
+  title: string;
+  state: string;
+  is_draft: boolean;
+  url: string;
+  author: string;
+  head_branch: string;
+  base_branch: string;
+  updated_at: string;
+}
+
+export interface CreatePrRequest {
+  provider: string;
+  from_repo: string;
+  from_branch: string;
+  to_repo: string;
+  to_branch: string;
+  title: string;
+  description: string;
+  draft: boolean;
+}
+
+export interface CreatePrResult {
+  number: number | null;
+  url: string;
+  title: string;
+}
+
+export interface ProviderAccount {
+  provider: string;
+  username: string;
+  display_name: string | null;
+  email: string | null;
+  avatar_url: string | null;
+  profile_url: string | null;
+  auth_method: "oauth_device" | "pat" | "gh_cli" | string;
+  scopes: string[];
+}
+
+export interface ProviderSummary {
+  id: string;
+  name: string;
+  supported: boolean;
+  connected: boolean;
+  account: ProviderAccount | null;
+  gh_cli_available: boolean;
+  gh_cli_authenticated: boolean;
+  gh_cli_user: string | null;
+  has_oauth_client_id: boolean;
+  oauth_client_id_source: string | null;
+}
+
+export interface ProviderPreferences {
+  github_client_id: string | null;
+  default_clone_dir: string | null;
+  preferred_clone_protocol: "https" | "ssh" | string;
+}
+
+export interface RemoteRepository {
+  id: string;
+  name: string;
+  full_name: string;
+  owner: string;
+  owner_avatar_url: string | null;
+  owner_type: string;
+  description: string | null;
+  private: boolean;
+  fork: boolean;
+  archived: boolean;
+  default_branch: string;
+  clone_url: string;
+  ssh_url: string;
+  html_url: string;
+  language: string | null;
+  stargazers_count: number;
+  updated_at: string;
+  is_owner: boolean;
+}
+
+export interface DeviceFlowStart {
+  device_code: string;
+  user_code: string;
+  verification_uri: string;
+  expires_in: number;
+  interval: number;
+}
+
+export interface DeviceFlowPollResult {
+  status: "pending" | "slow_down" | "authorized" | "expired" | "denied" | "error";
+  interval: number | null;
+  account: ProviderAccount | null;
+  message: string | null;
+}
+
+export interface CloneRepoRequest {
+  provider: string | null;
+  url: string;
+  destination_parent: string;
+  folder_name: string;
+}
+
+export interface CloneRepoResult {
+  path: string;
+  name: string;
+}
+
+export interface UndoState {
+  can_undo: boolean;
+  can_redo: boolean;
+  undo_label: string | null;
+  redo_label: string | null;
+}
+
 /** Payload serialized by the Rust `AppError` (`#[serde(tag="code", content="detail")]`). */
 export type AppErrorPayload =
   | { code: "NotARepo" }

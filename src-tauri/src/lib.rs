@@ -2,6 +2,7 @@ pub mod commands;
 pub mod error;
 pub mod git;
 pub mod graph;
+pub mod providers;
 pub mod repo_store;
 
 use error::AppError;
@@ -31,7 +32,63 @@ pub fn run() {
             commands::get_head,
             commands::get_graph,
             commands::get_commit,
-            commands::get_diff
+            commands::get_diff,
+            commands::get_working_detail,
+            commands::get_working_diff,
+            commands::stage_file,
+            commands::stage_all,
+            commands::unstage_file,
+            commands::unstage_all,
+            commands::discard_file,
+            commands::apply_hunk,
+            commands::discard_hunk,
+            commands::commit_changes,
+            commands::get_last_commit_message,
+            commands::checkout_branch,
+            commands::create_branch,
+            commands::delete_branch,
+            commands::rename_branch,
+            commands::fetch_all,
+            commands::pull_current,
+            commands::pull_branch,
+            commands::push_current,
+            commands::list_stashes,
+            commands::stash_save,
+            commands::stash_pop,
+            commands::stash_apply,
+            commands::stash_drop,
+            commands::reset_branch,
+            commands::cherry_pick,
+            commands::revert_commit,
+            commands::create_tag,
+            commands::delete_tag,
+            commands::merge_branches,
+            commands::rebase_branches,
+            commands::get_conflict_state,
+            commands::get_conflict_file,
+            commands::resolve_conflict_file,
+            commands::resolve_conflict_binary,
+            commands::complete_merge,
+            commands::abort_merge,
+            commands::get_pr_context,
+            commands::list_pull_requests,
+            commands::create_pull_request,
+            commands::save_provider_token,
+            commands::list_providers,
+            commands::get_provider_preferences,
+            commands::set_github_client_id,
+            commands::set_clone_preferences,
+            commands::connect_provider_pat,
+            commands::connect_github_gh_cli,
+            commands::start_github_device_flow,
+            commands::poll_github_device_flow,
+            commands::disconnect_provider,
+            commands::list_provider_repos,
+            commands::clone_repository,
+            commands::open_external_url,
+            commands::get_undo_state,
+            commands::undo_action,
+            commands::redo_action
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
