@@ -58,9 +58,17 @@ fn git_command_with_auth(
         if let Some(tok) = ctx.github_token.as_deref() {
             if repo_has_github_https_remote(repo) {
                 if let Some(hdr) = github_extra_header_config(tok) {
-                    // Disable global credential helper (e.g. Windows GCM) so it does not
-                    // override the repo's bound GitHub account token.
-                    cmd.args(["-c", "credential.helper=", "-c", &hdr]);
+                    // Disable both global and GitHub-scoped credential helpers (e.g. Windows GCM
+                    // and `gh auth setup-git` in ~/.gitconfig) so they never override the repo's
+                    // bound GitHub account token.
+                    cmd.args([
+                        "-c",
+                        "credential.helper=",
+                        "-c",
+                        "credential.https://github.com.helper=",
+                        "-c",
+                        &hdr,
+                    ]);
                 }
             }
         }

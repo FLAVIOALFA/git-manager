@@ -133,7 +133,14 @@ where
     cmd.env("GIT_TERMINAL_PROMPT", "0");
 
     if let Some(auth_cfg) = github_https_auth_config(url, github_token) {
-        cmd.args(["-c", "credential.helper=", "-c", &auth_cfg]);
+        cmd.args([
+            "-c",
+            "credential.helper=",
+            "-c",
+            "credential.https://github.com.helper=",
+            "-c",
+            &auth_cfg,
+        ]);
     }
     if let Some(ssh_cmd) = ssh_key_path.and_then(build_ssh_command) {
         cmd.env("GIT_SSH_COMMAND", ssh_cmd);
