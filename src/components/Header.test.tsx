@@ -397,4 +397,71 @@ describe("Header", () => {
     fireEvent.keyDown(searchInput, { key: "Enter" });
     expect(openRepoSpy).toHaveBeenCalledWith("D:\\works\\mbv.cms.scripts");
   });
+
+  it("opens the repo account quick-switcher and switches or syncs the active account", async () => {
+    const setRepoAccountSpy = vi.fn(async () => {});
+    const syncSpy = vi.fn(async () => {});
+    const personal = {
+      id: "github:flavio-personal",
+      provider: "github",
+      username: "flavio-personal",
+      display_name: "Flavio Personal",
+      email: "flavio@personal.dev",
+      avatar_url: null,
+      profile_url: null,
+      auth_method: "pat",
+      scopes: ["repo"],
+      label: "Personal",
+      color: "#22c55e",
+      git_name: "Flavio Personal",
+      git_email: "flavio@personal.dev",
+      is_default: true,
+    };
+    const work = {
+      id: "github:flavio-work",
+      provider: "github",
+      username: "flavio-work",
+      display_name: "Flavio Work",
+      email: "flavio@work.com",
+      avatar_url: null,
+      profile_url: null,
+      auth_method: "pat",
+      scopes: ["repo"],
+      label: "Trabajo",
+      color: "#a855f7",
+      git_name: "Flavio Work",
+      git_email: "flavio@work.com",
+      is_default: false,
+    };
+
+    setRepo({ branch: "main", sha: "abc" });
+    useRepoStore.setState({
+      accounts: [personal, work],
+      repoAccount: {
+        account: personal,
+        source: "default",
+        local_git_name: "Other",
+        local_git_email: "other@local.dev",
+      },
+      setRepoAccount: setRepoAccountSpy,
+      syncRepoAccountToGitConfig: syncSpy,
+    });
+
+    render(<Header />);
+
+    const pill = screen.getByTestId("repo-account-pill");
+    expect(pill).toHaveTextContent("Personal");
+    expect(pill).toHaveTextContent("Def");
+
+    fireEvent.click(pill);
+    expect(screen.getByTestId("account-switcher-popover")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("menuitem", { name: /Trabajo/i }));
+    expect(setRepoAccountSpy).toHaveBeenCalledWith("github:flavio-work", false);
+
+    // Reopen and sync to .git/config
+    fireEvent.click(pill);
+    fireEvent.click(screen.getByRole("button", { name: /Sincronizar con \.git\/config/i }));
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+  });
 });

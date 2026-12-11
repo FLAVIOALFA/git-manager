@@ -3,7 +3,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::error::AppError;
-use crate::git::runner::{run_git, run_git_write};
+use crate::git::runner::{GitAuthContext, run_git, run_git_write, run_git_write_with_auth};
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct StashEntry {
@@ -67,18 +67,38 @@ pub fn rename_branch(repo: &Path, old_name: &str, new_name: &str) -> Result<(), 
 }
 
 pub fn fetch_all(repo: &Path) -> Result<String, AppError> {
-    run_git_write(repo, &["fetch", "--all", "--prune"])
+    fetch_all_with_auth(repo, None)
+}
+
+pub fn fetch_all_with_auth(repo: &Path, auth: Option<&GitAuthContext>) -> Result<String, AppError> {
+    run_git_write_with_auth(repo, &["fetch", "--all", "--prune"], auth)
 }
 
 pub fn pull_current(repo: &Path, rebase: bool) -> Result<String, AppError> {
+    pull_current_with_auth(repo, rebase, None)
+}
+
+pub fn pull_current_with_auth(
+    repo: &Path,
+    rebase: bool,
+    auth: Option<&GitAuthContext>,
+) -> Result<String, AppError> {
     if rebase {
-        run_git_write(repo, &["pull", "--rebase"])
+        run_git_write_with_auth(repo, &["pull", "--rebase"], auth)
     } else {
-        run_git_write(repo, &["pull"])
+        run_git_write_with_auth(repo, &["pull"], auth)
     }
 }
 
 pub fn pull_branch(repo: &Path, branch: &str) -> Result<String, AppError> {
+    pull_branch_with_auth(repo, branch, None)
+}
+
+pub fn pull_branch_with_auth(
+    repo: &Path,
+    branch: &str,
+    auth: Option<&GitAuthContext>,
+) -> Result<String, AppError> {
     let trimmed = branch.trim();
     if trimmed.is_empty() {
         return Err(AppError::GitFailed {
@@ -117,17 +137,25 @@ pub fn pull_branch(repo: &Path, branch: &str) -> Result<String, AppError> {
         )
         .is_ok();
         if has_upstream {
-            return run_git_write(repo, &["pull"]);
+            return run_git_write_with_auth(repo, &["pull"], auth);
         }
-        return run_git_write(repo, &["pull", &remote, &remote_branch]);
+        return run_git_write_with_auth(repo, &["pull", &remote, &remote_branch], auth);
     }
 
     let ff_refspec = format!("refs/heads/{remote_branch}:refs/heads/{trimmed}");
     let tracking_refspec = format!("+refs/heads/{remote_branch}:refs/remotes/{remote}/{remote_branch}");
-    run_git_write(repo, &["fetch", &remote, &ff_refspec, &tracking_refspec])
+    run_git_write_with_auth(repo, &["fetch", &remote, &ff_refspec, &tracking_refspec], auth)
 }
 
 pub fn push_current(repo: &Path, force_with_lease: bool) -> Result<String, AppError> {
+    push_current_with_auth(repo, force_with_lease, None)
+}
+
+pub fn push_current_with_auth(
+    repo: &Path,
+    force_with_lease: bool,
+    auth: Option<&GitAuthContext>,
+) -> Result<String, AppError> {
     let branch = run_git(repo, &["symbolic-ref", "--short", "HEAD"])
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
@@ -137,12 +165,12 @@ pub fn push_current(repo: &Path, force_with_lease: bool) -> Result<String, AppEr
         if force_with_lease {
             args.insert(1, "--force-with-lease");
         }
-        return run_git_write(repo, &args);
+        return run_git_write_with_auth(repo, &args, auth);
     }
     if force_with_lease {
-        run_git_write(repo, &["push", "--force-with-lease"])
+        run_git_write_with_auth(repo, &["push", "--force-with-lease"], auth)
     } else {
-        run_git_write(repo, &["push"])
+        run_git_write_with_auth(repo, &["push"], auth)
     }
 }
 

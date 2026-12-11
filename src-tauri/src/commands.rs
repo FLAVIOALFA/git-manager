@@ -22,19 +22,23 @@ use crate::git::pr::{
 };
 use crate::git::refs::{HeadState, RefInfo, RefKind, head_state, list_refs};
 use crate::git::run_git;
-use crate::git::runner::run_git_write;
+use crate::git::runner::{
+    GitAuthContext, read_local_git_identity, run_git_write, sync_local_git_identity,
+};
 use crate::git::show::{CommitDetail, FileDiff, commit_detail, file_diff};
 use crate::git::stage::{self, WorkingTreeDetail};
 use crate::git::status::{WorkingStatus, working_tree_status};
 use crate::graph::session::{GraphPage, GraphSession};
 use crate::providers::clone::{CloneRepoRequest, CloneRepoResult, clone_repository as do_clone_repository};
 use crate::providers::github::{
-    DeviceFlowPollResult, DeviceFlowStart, GitHubProvider, RawDevicePoll, import_gh_cli_token,
-    poll_device_flow_raw, start_device_flow,
+    DeviceFlowPollResult, DeviceFlowStart, GitHubProvider, RawDevicePoll,
+    check_gh_cli_status_detailed, import_gh_cli_token_for, poll_device_flow_raw, start_device_flow,
 };
 use crate::providers::{
-    GitProvider, ProviderAccount, ProviderManager, ProviderPreferences, ProviderSummary,
-    RemoteRepository, build_poll_result, open_external_url as do_open_external_url,
+    AccountProfileUpdate, CreateGenericAccountRequest, GitProvider, ProviderAccount,
+    ProviderManager, ProviderPreferences, ProviderSummary, RemoteRepository, ResolvedRepoAccount,
+    SshKeyCandidate, build_poll_result, list_ssh_keys as do_list_ssh_keys,
+    open_external_url as do_open_external_url,
 };
 use crate::repo_store::RecentRepos;
 
@@ -486,6 +490,7 @@ pub async fn commit_changes(
     amend: bool,
 ) -> Result<String, AppError> {
     let repo = current_path(&state)?;
+    let (_, auth) = resolve_repo_account_and_auth(&state, &repo).await?;
     let repo_for_before = repo.clone();
     let before = blocking(move || {
         let head = head_state(&repo_for_before)?;
@@ -493,7 +498,17 @@ pub async fn commit_changes(
     })
     .await?;
 
-    let sha = blocking(move || stage::commit_changes(&repo, &summary, &description, amend)).await?;
+    let sha = blocking(move || {
+        stage::commit_changes_with_identity(
+            &repo,
+            &summary,
+            &description,
+            amend,
+            auth.git_name.as_deref(),
+            auth.git_email.as_deref(),
+        )
+    })
+    .await?;
     if let (Some(branch), before_sha) = before {
         record_undo(
             &state,
@@ -561,7 +576,8 @@ pub async fn rename_branch(
 #[tauri::command]
 pub async fn fetch_all(state: State<'_, AppState>) -> Result<String, AppError> {
     let repo = current_path(&state)?;
-    blocking(move || ops::fetch_all(&repo)).await
+    let (_, auth) = resolve_repo_account_and_auth(&state, &repo).await?;
+    blocking(move || ops::fetch_all_with_auth(&repo, Some(&auth))).await
 }
 
 #[tauri::command]
@@ -570,14 +586,16 @@ pub async fn pull_current(
     rebase: Option<bool>,
 ) -> Result<String, AppError> {
     let repo = current_path(&state)?;
+    let (_, auth) = resolve_repo_account_and_auth(&state, &repo).await?;
     let use_rebase = rebase.unwrap_or(false);
-    blocking(move || ops::pull_current(&repo, use_rebase)).await
+    blocking(move || ops::pull_current_with_auth(&repo, use_rebase, Some(&auth))).await
 }
 
 #[tauri::command]
 pub async fn pull_branch(state: State<'_, AppState>, branch: String) -> Result<String, AppError> {
     let repo = current_path(&state)?;
-    blocking(move || ops::pull_branch(&repo, &branch)).await
+    let (_, auth) = resolve_repo_account_and_auth(&state, &repo).await?;
+    blocking(move || ops::pull_branch_with_auth(&repo, &branch, Some(&auth))).await
 }
 
 #[tauri::command]
@@ -586,7 +604,8 @@ pub async fn push_current(
     force_with_lease: bool,
 ) -> Result<String, AppError> {
     let repo = current_path(&state)?;
-    blocking(move || ops::push_current(&repo, force_with_lease)).await
+    let (_, auth) = resolve_repo_account_and_auth(&state, &repo).await?;
+    blocking(move || ops::push_current_with_auth(&repo, force_with_lease, Some(&auth))).await
 }
 
 #[tauri::command]
@@ -844,12 +863,78 @@ pub async fn abort_merge(state: State<'_, AppState>) -> Result<(), AppError> {
     blocking(move || abort_active_merge(&repo, session)).await
 }
 
-fn effective_tokens(state: &State<'_, AppState>) -> Result<ProviderTokens, AppError> {
+fn detect_repo_hints(repo: &Path) -> (Option<String>, Option<String>, Option<String>) {
+    let remotes = pr::list_remotes(repo);
+    let primary = remotes
+        .iter()
+        .find(|r| r.remote_name == "origin")
+        .or_else(|| remotes.first());
+    let remote_owner = primary
+        .filter(|r| r.provider == "github")
+        .and_then(|r| r.full_name.split('/').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let (local_name, local_email) = read_local_git_identity(repo);
+    (remote_owner, local_name, local_email)
+}
+
+async fn resolve_repo_account_and_auth(
+    state: &State<'_, AppState>,
+    repo: &Path,
+) -> Result<(ResolvedRepoAccount, GitAuthContext), AppError> {
+    let repo_clone = repo.to_path_buf();
+    let (remote_owner, local_git_name, local_git_email) =
+        blocking(move || Ok(detect_repo_hints(&repo_clone))).await?;
+
+    let repo_str = repo.to_string_lossy();
+    let (account, source, github_token) = {
+        let mgr = state.providers.lock().map_err(lock_err)?;
+        let (acc, src) = mgr.resolve_account_for_repo(
+            &repo_str,
+            remote_owner.as_deref(),
+            local_git_email.as_deref(),
+        );
+        let tok = acc.as_ref().and_then(|a| {
+            if a.provider == "github" {
+                mgr.get_token_for_account(&a.id)
+            } else {
+                None
+            }
+        });
+        (acc, src.to_string(), tok)
+    };
+
+    let auth = GitAuthContext {
+        github_token,
+        ssh_key_path: account.as_ref().and_then(|a| a.ssh_key_path.clone()),
+        git_name: account.as_ref().and_then(|a| {
+            a.git_name
+                .clone()
+                .or_else(|| a.display_name.clone())
+                .or_else(|| Some(a.username.clone()))
+        }),
+        git_email: account
+            .as_ref()
+            .and_then(|a| a.git_email.clone().or_else(|| a.email.clone())),
+    };
+
+    let resolved = ResolvedRepoAccount {
+        account,
+        source,
+        local_git_name,
+        local_git_email,
+    };
+    Ok((resolved, auth))
+}
+
+fn effective_tokens_for_auth(
+    state: &State<'_, AppState>,
+    auth: &GitAuthContext,
+) -> Result<ProviderTokens, AppError> {
     let mut tokens = state.tokens.lock().map_err(lock_err)?.clone();
-    if let Ok(mgr) = state.providers.lock() {
-        if let Some(gh_tok) = mgr.get_token("github") {
-            tokens.github = Some(gh_tok);
-        }
+    if let Some(ref gh_tok) = auth.github_token {
+        tokens.github = Some(gh_tok.clone());
     }
     Ok(tokens)
 }
@@ -857,7 +942,8 @@ fn effective_tokens(state: &State<'_, AppState>) -> Result<ProviderTokens, AppEr
 #[tauri::command]
 pub async fn get_pr_context(state: State<'_, AppState>) -> Result<PrContext, AppError> {
     let repo = current_path(&state)?;
-    let tokens = effective_tokens(&state)?;
+    let (_, auth) = resolve_repo_account_and_auth(&state, &repo).await?;
+    let tokens = effective_tokens_for_auth(&state, &auth)?;
     blocking(move || Ok(pr::get_pr_context(&repo, &tokens))).await
 }
 
@@ -866,7 +952,8 @@ pub async fn list_pull_requests(
     state: State<'_, AppState>,
 ) -> Result<Vec<PullRequestItem>, AppError> {
     let repo = current_path(&state)?;
-    let tokens = effective_tokens(&state)?;
+    let (_, auth) = resolve_repo_account_and_auth(&state, &repo).await?;
+    let tokens = effective_tokens_for_auth(&state, &auth)?;
     blocking(move || pr::list_pull_requests(&repo, &tokens)).await
 }
 
@@ -876,8 +963,9 @@ pub async fn create_pull_request(
     request: CreatePrRequest,
 ) -> Result<CreatePrResult, AppError> {
     let repo = current_path(&state)?;
-    let tokens = effective_tokens(&state)?;
-    blocking(move || pr::create_pull_request(&repo, &request, &tokens)).await
+    let (_, auth) = resolve_repo_account_and_auth(&state, &repo).await?;
+    let tokens = effective_tokens_for_auth(&state, &auth)?;
+    blocking(move || pr::create_pull_request(&repo, &request, &tokens, Some(&auth))).await
 }
 
 #[tauri::command]
@@ -894,25 +982,31 @@ pub fn save_provider_token(
 #[tauri::command]
 pub async fn list_providers(state: State<'_, AppState>) -> Result<Vec<ProviderSummary>, AppError> {
     // Snapshot keyring/config state quickly, then check gh CLI off the main thread.
-    let (gh_token_present, gh_account, cid_info) = {
+    let (gh_accounts, cid_info) = {
         let mgr = state.providers.lock().map_err(lock_err)?;
         (
-            mgr.get_token("github").is_some(),
-            mgr.get_account("github"),
+            mgr.list_connected_accounts_for_provider("github"),
             mgr.resolve_github_client_id(None),
         )
     };
+    let primary_gh = gh_accounts
+        .iter()
+        .find(|a| a.is_default)
+        .or_else(|| gh_accounts.first())
+        .cloned();
     blocking(move || {
-        let (gh_avail, gh_auth, gh_user) = crate::providers::github::check_gh_cli_status();
+        let (gh_avail, gh_auth, gh_user, gh_cli_accounts) = check_gh_cli_status_detailed();
         let github = ProviderSummary {
             id: "github".into(),
             name: "GitHub".into(),
             supported: true,
-            connected: gh_token_present && gh_account.is_some(),
-            account: if gh_token_present { gh_account } else { None },
+            connected: !gh_accounts.is_empty(),
+            account: primary_gh,
+            accounts: gh_accounts,
             gh_cli_available: gh_avail,
             gh_cli_authenticated: gh_auth,
             gh_cli_user: gh_user,
+            gh_cli_accounts,
             has_oauth_client_id: cid_info.is_some(),
             oauth_client_id_source: cid_info.map(|(_, src)| src.to_string()),
         };
@@ -922,9 +1016,11 @@ pub async fn list_providers(state: State<'_, AppState>) -> Result<Vec<ProviderSu
             supported: false,
             connected: false,
             account: None,
+            accounts: Vec::new(),
             gh_cli_available: false,
             gh_cli_authenticated: false,
             gh_cli_user: None,
+            gh_cli_accounts: Vec::new(),
             has_oauth_client_id: false,
             oauth_client_id_source: None,
         };
@@ -934,15 +1030,109 @@ pub async fn list_providers(state: State<'_, AppState>) -> Result<Vec<ProviderSu
             supported: false,
             connected: false,
             account: None,
+            accounts: Vec::new(),
             gh_cli_available: false,
             gh_cli_authenticated: false,
             gh_cli_user: None,
+            gh_cli_accounts: Vec::new(),
             has_oauth_client_id: false,
             oauth_client_id_source: None,
         };
         Ok(vec![github, gitlab, bitbucket])
     })
     .await
+}
+
+#[tauri::command]
+pub fn list_accounts(state: State<'_, AppState>) -> Result<Vec<ProviderAccount>, AppError> {
+    let mgr = state.providers.lock().map_err(lock_err)?;
+    Ok(mgr.list_accounts())
+}
+
+#[tauri::command]
+pub fn create_generic_account(
+    state: State<'_, AppState>,
+    request: CreateGenericAccountRequest,
+) -> Result<ProviderAccount, AppError> {
+    let mut mgr = state.providers.lock().map_err(lock_err)?;
+    mgr.create_generic_account(request)
+}
+
+#[tauri::command]
+pub fn update_account_profile(
+    state: State<'_, AppState>,
+    account_id: String,
+    patch: AccountProfileUpdate,
+) -> Result<ProviderAccount, AppError> {
+    let mut mgr = state.providers.lock().map_err(lock_err)?;
+    mgr.update_account_profile(&account_id, patch)
+}
+
+#[tauri::command]
+pub fn set_default_account(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<(), AppError> {
+    let mut mgr = state.providers.lock().map_err(lock_err)?;
+    mgr.set_default_account(&account_id)
+}
+
+#[tauri::command]
+pub fn remove_account(state: State<'_, AppState>, account_id: String) -> Result<(), AppError> {
+    let mut mgr = state.providers.lock().map_err(lock_err)?;
+    mgr.remove_account(&account_id)
+}
+
+#[tauri::command]
+pub fn list_ssh_keys() -> Vec<SshKeyCandidate> {
+    do_list_ssh_keys()
+}
+
+#[tauri::command]
+pub async fn get_repo_account(state: State<'_, AppState>) -> Result<ResolvedRepoAccount, AppError> {
+    let repo = current_path(&state)?;
+    let (resolved, _) = resolve_repo_account_and_auth(&state, &repo).await?;
+    Ok(resolved)
+}
+
+#[tauri::command]
+pub async fn set_repo_account(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+    sync_git_config: Option<bool>,
+) -> Result<ResolvedRepoAccount, AppError> {
+    let repo = current_path(&state)?;
+    let repo_str = repo.to_string_lossy().into_owned();
+    {
+        let mut mgr = state.providers.lock().map_err(lock_err)?;
+        mgr.bind_repo_account(&repo_str, account_id.as_deref())?;
+    }
+    let (resolved, auth) = resolve_repo_account_and_auth(&state, &repo).await?;
+    if sync_git_config.unwrap_or(false) {
+        let repo_sync = repo.clone();
+        let gname = auth.git_name.clone();
+        let gemail = auth.git_email.clone();
+        blocking(move || sync_local_git_identity(&repo_sync, gname.as_deref(), gemail.as_deref()))
+            .await?;
+        let (reloaded, _) = resolve_repo_account_and_auth(&state, &repo).await?;
+        return Ok(reloaded);
+    }
+    Ok(resolved)
+}
+
+#[tauri::command]
+pub async fn sync_repo_account_to_git_config(
+    state: State<'_, AppState>,
+) -> Result<ResolvedRepoAccount, AppError> {
+    let repo = current_path(&state)?;
+    let (_, auth) = resolve_repo_account_and_auth(&state, &repo).await?;
+    let repo_sync = repo.clone();
+    blocking(move || {
+        sync_local_git_identity(&repo_sync, auth.git_name.as_deref(), auth.git_email.as_deref())
+    })
+    .await?;
+    let (resolved, _) = resolve_repo_account_and_auth(&state, &repo).await?;
+    Ok(resolved)
 }
 
 #[tauri::command]
@@ -990,8 +1180,11 @@ pub async fn connect_provider_pat(
 }
 
 #[tauri::command]
-pub async fn connect_github_gh_cli(state: State<'_, AppState>) -> Result<ProviderAccount, AppError> {
-    let (token, account) = blocking(import_gh_cli_token).await?;
+pub async fn connect_github_gh_cli(
+    state: State<'_, AppState>,
+    username: Option<String>,
+) -> Result<ProviderAccount, AppError> {
+    let (token, account) = blocking(move || import_gh_cli_token_for(username.as_deref())).await?;
     let mut mgr = state.providers.lock().map_err(lock_err)?;
     mgr.save_connected_account("github", &token, account)
 }
@@ -1066,12 +1259,20 @@ pub async fn poll_github_device_flow(
 }
 
 #[tauri::command]
-pub fn disconnect_provider(state: State<'_, AppState>, provider: String) -> Result<(), AppError> {
+pub fn disconnect_provider(
+    state: State<'_, AppState>,
+    provider: String,
+    account_id: Option<String>,
+) -> Result<(), AppError> {
     {
         let mut mgr = state.providers.lock().map_err(lock_err)?;
-        mgr.disconnect(&provider)?;
+        if let Some(id) = account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            mgr.remove_account(id)?;
+        } else {
+            mgr.disconnect(&provider)?;
+        }
     }
-    if provider == "github" {
+    if provider == "github" && account_id.is_none() {
         if let Ok(mut tokens) = state.tokens.lock() {
             tokens.set_token("github", None);
             let _ = tokens.save();
@@ -1084,6 +1285,7 @@ pub fn disconnect_provider(state: State<'_, AppState>, provider: String) -> Resu
 pub async fn list_provider_repos(
     state: State<'_, AppState>,
     provider: String,
+    account_id: Option<String>,
 ) -> Result<Vec<RemoteRepository>, AppError> {
     if provider != "github" {
         return Err(AppError::GitFailed {
@@ -1092,11 +1294,19 @@ pub async fn list_provider_repos(
     }
     let (token, viewer_login) = {
         let mgr = state.providers.lock().map_err(lock_err)?;
-        let tok = mgr.get_token("github").ok_or_else(|| AppError::GitFailed {
-            stderr: "GitHub is not connected. Connect your account first.".into(),
-        })?;
-        let login = mgr.get_account("github").map(|a| a.username);
-        (tok, login)
+        if let Some(id) = account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let tok = mgr.get_token_for_account(id).ok_or_else(|| AppError::GitFailed {
+                stderr: "Selected GitHub account is not connected.".into(),
+            })?;
+            let login = mgr.get_account_by_id(id).map(|a| a.username);
+            (tok, login)
+        } else {
+            let tok = mgr.get_token("github").ok_or_else(|| AppError::GitFailed {
+                stderr: "GitHub is not connected. Connect your account first.".into(),
+            })?;
+            let login = mgr.get_account("github").map(|a| a.username);
+            (tok, login)
+        }
     };
     blocking(move || GitHubProvider.list_repositories(&token, viewer_login.as_deref())).await
 }
@@ -1107,14 +1317,32 @@ pub async fn clone_repository(
     state: State<'_, AppState>,
     request: CloneRepoRequest,
 ) -> Result<CloneRepoResult, AppError> {
-    let github_token = {
+    let (resolved_account_id, github_token, ssh_key_path) = {
         let mgr = state.providers.lock().map_err(lock_err)?;
-        mgr.get_token("github")
+        if let Some(ref id) = request.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let acc = mgr.get_account_by_id(id);
+            let tok = acc
+                .as_ref()
+                .filter(|a| a.provider == "github")
+                .and_then(|a| mgr.get_token_for_account(&a.id));
+            let ssh = acc.as_ref().and_then(|a| a.ssh_key_path.clone());
+            (acc.map(|a| a.id), tok, ssh)
+        } else if request.provider.as_deref() == Some("github") {
+            let acc = mgr.get_account("github");
+            let tok = acc.as_ref().and_then(|a| mgr.get_token_for_account(&a.id));
+            let ssh = acc.as_ref().and_then(|a| a.ssh_key_path.clone());
+            (acc.map(|a| a.id), tok, ssh)
+        } else {
+            let acc = mgr.get_account("github");
+            let tok = acc.as_ref().and_then(|a| mgr.get_token_for_account(&a.id));
+            let ssh = acc.as_ref().and_then(|a| a.ssh_key_path.clone());
+            (None, tok, ssh)
+        }
     };
     let dest_parent = request.destination_parent.clone();
     let app_for_progress = app.clone();
     let result = blocking(move || {
-        do_clone_repository(&request, github_token.as_deref(), |line| {
+        do_clone_repository(&request, github_token.as_deref(), ssh_key_path.as_deref(), |line| {
             let _ = app_for_progress.emit("clone-progress", line);
         })
     })
@@ -1122,6 +1350,9 @@ pub async fn clone_repository(
 
     if let Ok(mut mgr) = state.providers.lock() {
         let _ = mgr.set_clone_preferences(Some(dest_parent), None);
+        if let Some(acc_id) = resolved_account_id {
+            let _ = mgr.bind_repo_account(&result.path, Some(&acc_id));
+        }
     }
 
     Ok(result)

@@ -90,6 +90,10 @@ pub fn provider_secret_key(provider_id: &str) -> String {
     format!("provider:{provider_id}")
 }
 
+pub fn account_secret_key(account_id: &str) -> String {
+    format!("account:{account_id}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

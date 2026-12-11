@@ -4,7 +4,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::error::AppError;
-use crate::git::runner::{run_git, run_git_with_stdin, run_git_write};
+use crate::git::runner::{run_git, run_git_with_stdin, run_git_with_stdin_and_identity, run_git_write};
 use crate::git::show::FileDiff;
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -269,6 +269,17 @@ pub fn commit_changes(
     description: &str,
     amend: bool,
 ) -> Result<String, AppError> {
+    commit_changes_with_identity(repo, summary, description, amend, None, None)
+}
+
+pub fn commit_changes_with_identity(
+    repo: &Path,
+    summary: &str,
+    description: &str,
+    amend: bool,
+    git_name: Option<&str>,
+    git_email: Option<&str>,
+) -> Result<String, AppError> {
     let msg = if description.trim().is_empty() {
         summary.trim().to_string()
     } else {
@@ -281,7 +292,7 @@ pub fn commit_changes(
     if amend {
         args.push("--amend");
     }
-    run_git_with_stdin(repo, &args, msg.as_bytes())?;
+    run_git_with_stdin_and_identity(repo, &args, msg.as_bytes(), git_name, git_email)?;
     let sha = run_git(repo, &["rev-parse", "HEAD"])?;
     Ok(sha.trim().to_string())
 }

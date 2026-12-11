@@ -1,20 +1,41 @@
 import { useEffect, useRef, useState } from "react";
 import * as api from "../../api/git";
-import type { DeviceFlowStart, PrContext, ProviderSummary } from "../../api/types";
+import type {
+  DeviceFlowStart,
+  PrContext,
+  ProviderAccount,
+  ProviderSummary,
+  SshKeyCandidate,
+} from "../../api/types";
 import {
   AUTO_FETCH_OPTIONS,
   formatAutoFetchInterval,
   useRepoStore,
 } from "../../store/useRepoStore";
 
-type ProviderTab = "github" | "gitlab" | "bitbucket" | "general";
+type ProviderTab = "github" | "generic" | "gitlab" | "bitbucket" | "general";
 type GithubAuthTab = "oauth" | "gh" | "pat";
 
 const AUTH_METHOD_LABELS: Record<string, string> = {
   oauth_device: "OAuth Device Flow",
   pat: "Personal Access Token",
   gh_cli: "gh CLI",
+  local: "Perfil Git / SSH",
 };
+
+const ACCOUNT_COLORS = [
+  "#38bdf8",
+  "#22c55e",
+  "#a855f7",
+  "#f59e0b",
+  "#f43f5e",
+  "#14b8a6",
+];
+
+function sshKeyBasename(path: string): string {
+  const parts = path.replace(/[\\/]+$/, "").split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
 
 export default function ProviderSettingsModal() {
   const open = useRepoStore((s) => s.settingsOpen);
@@ -22,6 +43,7 @@ export default function ProviderSettingsModal() {
   const setCloneModalOpen = useRepoStore((s) => s.setCloneModalOpen);
   const repo = useRepoStore((s) => s.repo);
   const providers = useRepoStore((s) => s.providers);
+  const accounts = useRepoStore((s) => s.accounts);
   const refreshProviders = useRepoStore((s) => s.refreshProviders);
   const refreshPullRequests = useRepoStore((s) => s.refreshPullRequests);
   const showToast = useRepoStore((s) => s.showToast);
@@ -33,6 +55,7 @@ export default function ProviderSettingsModal() {
 
   const [activeTab, setActiveTab] = useState<ProviderTab>("github");
   const [ghAuthTab, setGhAuthTab] = useState<GithubAuthTab>("oauth");
+  const [showAddGithub, setShowAddGithub] = useState(false);
 
   // GitHub OAuth Device Flow state
   const [clientId, setClientId] = useState("");
@@ -41,8 +64,28 @@ export default function ProviderSettingsModal() {
   const [copiedCode, setCopiedCode] = useState(false);
   const pollTimerRef = useRef<number | null>(null);
 
-  // GitHub PAT state
+  // GitHub PAT & gh CLI state
   const [patInput, setPatInput] = useState("");
+  const [selectedGhUser, setSelectedGhUser] = useState<string>("");
+
+  // Account profile inline editor state
+  const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
+  const [editLabel, setEditLabel] = useState("");
+  const [editColor, setEditColor] = useState("");
+  const [editGitName, setEditGitName] = useState("");
+  const [editGitEmail, setEditGitEmail] = useState("");
+  const [editSshKeyPath, setEditSshKeyPath] = useState("");
+
+  // Generic/SSH account creation state
+  const [newLabel, setNewLabel] = useState("");
+  const [newColor, setNewColor] = useState(ACCOUNT_COLORS[0]);
+  const [newGitName, setNewGitName] = useState("");
+  const [newGitEmail, setNewGitEmail] = useState("");
+  const [newSshKeyPath, setNewSshKeyPath] = useState("");
+  const [newIsDefault, setNewIsDefault] = useState(false);
+
+  // Detected SSH keys in ~/.ssh
+  const [sshKeys, setSshKeys] = useState<SshKeyCandidate[]>([]);
 
   // Legacy GitLab / Bitbucket PR tokens
   const [prCtx, setPrCtx] = useState<PrContext | null>(null);
@@ -65,6 +108,8 @@ export default function ProviderSettingsModal() {
       setDeviceFlow(null);
       setDeviceStatus(null);
       setError(null);
+      setEditingAccountId(null);
+      setShowAddGithub(false);
       return;
     }
 
@@ -75,6 +120,15 @@ export default function ProviderSettingsModal() {
         if (prefs.github_client_id) setClientId(prefs.github_client_id);
       })
       .catch(() => {});
+
+    if (typeof api.listSshKeys === "function") {
+      api
+        .listSshKeys()
+        .then((keys) => {
+          if (Array.isArray(keys)) setSshKeys(keys);
+        })
+        .catch(() => {});
+    }
 
     if (repo) {
       api
@@ -95,13 +149,20 @@ export default function ProviderSettingsModal() {
     return () => window.removeEventListener("keydown", onKey);
   }, [open, setOpen]);
 
-  // Cleanup polling timer on unmount
   useEffect(() => () => stopPolling(), []);
 
   if (!open) return null;
 
   const githubSummary: ProviderSummary | undefined = providers.find((p) => p.id === "github");
-  const githubConnected = Boolean(githubSummary?.connected && githubSummary.account);
+  const githubAccounts: ProviderAccount[] =
+    githubSummary?.accounts && githubSummary.accounts.length > 0
+      ? githubSummary.accounts
+      : githubSummary?.connected && githubSummary.account
+        ? [githubSummary.account]
+        : [];
+  const genericAccounts: ProviderAccount[] = accounts.filter((a) => a.provider === "generic");
+  const githubConnected = githubAccounts.length > 0;
+  const ghCliAccounts = githubSummary?.gh_cli_accounts ?? [];
 
   const onAfterProviderChange = async (toastMsg: string) => {
     await refreshProviders();
@@ -113,6 +174,56 @@ export default function ProviderSettingsModal() {
         .catch(() => {});
     }
     showToast(toastMsg, "ok");
+  };
+
+  const openEditorFor = (acc: ProviderAccount) => {
+    setEditingAccountId(acc.id);
+    setEditLabel(acc.label ?? "");
+    setEditColor(acc.color ?? ACCOUNT_COLORS[0]);
+    setEditGitName(acc.git_name ?? acc.display_name ?? acc.username);
+    setEditGitEmail(acc.git_email ?? acc.email ?? "");
+    setEditSshKeyPath(acc.ssh_key_path ?? "");
+    setError(null);
+  };
+
+  const handleSaveProfile = async (e: React.FormEvent, accountId: string) => {
+    e.preventDefault();
+    setError(null);
+    setBusy(true);
+    try {
+      await api.updateAccountProfile(accountId, {
+        label: editLabel.trim(),
+        color: editColor.trim(),
+        git_name: editGitName.trim(),
+        git_email: editGitEmail.trim(),
+        ssh_key_path: editSshKeyPath.trim(),
+      });
+      setEditingAccountId(null);
+      await onAfterProviderChange("Perfil de cuenta actualizado");
+    } catch (err) {
+      setError(api.describeError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSetDefault = async (accountId: string) => {
+    setError(null);
+    setBusy(true);
+    try {
+      await api.setDefaultAccount(accountId);
+      await onAfterProviderChange("Cuenta marcada como predeterminada");
+    } catch (err) {
+      setError(api.describeError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePickSshKey = async (setter: (path: string) => void) => {
+    if (typeof api.pickFile !== "function") return;
+    const chosen = await api.pickFile();
+    if (chosen) setter(chosen);
   };
 
   const handleStartDeviceFlow = async () => {
@@ -133,6 +244,7 @@ export default function ProviderSettingsModal() {
               stopPolling();
               setDeviceFlow(null);
               setDeviceStatus(null);
+              setShowAddGithub(false);
               await onAfterProviderChange(`Conectado a GitHub como @${res.account.username}`);
             } else if (res.status === "pending") {
               schedulePoll(delaySec, code, cid);
@@ -181,7 +293,11 @@ export default function ProviderSettingsModal() {
     setError(null);
     setBusy(true);
     try {
-      const account = await api.connectGithubGhCli();
+      const targetUser = selectedGhUser.trim() || undefined;
+      const account = targetUser
+        ? await api.connectGithubGhCli(targetUser)
+        : await api.connectGithubGhCli();
+      setShowAddGithub(false);
       await onAfterProviderChange(`Conectado a GitHub como @${account.username} (gh CLI)`);
     } catch (err) {
       setError(api.describeError(err));
@@ -198,6 +314,7 @@ export default function ProviderSettingsModal() {
     try {
       const account = await api.connectProviderPat("github", patInput.trim());
       setPatInput("");
+      setShowAddGithub(false);
       await onAfterProviderChange(`Conectado a GitHub como @${account.username}`);
     } catch (err) {
       setError(api.describeError(err));
@@ -206,12 +323,48 @@ export default function ProviderSettingsModal() {
     }
   };
 
-  const handleDisconnectGithub = async () => {
+  const handleDisconnectAccount = async (acc: ProviderAccount) => {
     setError(null);
     setBusy(true);
     try {
-      await api.disconnectProvider("github");
-      await onAfterProviderChange("Cuenta de GitHub desconectada");
+      if (acc.provider === "generic" && typeof api.removeAccount === "function") {
+        await api.removeAccount(acc.id);
+      } else if (acc.id) {
+        await api.disconnectProvider(acc.provider, acc.id);
+      } else {
+        await api.disconnectProvider(acc.provider);
+      }
+      if (editingAccountId === acc.id) setEditingAccountId(null);
+      await onAfterProviderChange(
+        `Cuenta ${acc.label || `@${acc.username}`} desconectada`,
+      );
+    } catch (err) {
+      setError(api.describeError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateGenericAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newLabel.trim() || !newGitName.trim() || !newGitEmail.trim()) return;
+    setError(null);
+    setBusy(true);
+    try {
+      const created = await api.createGenericAccount({
+        label: newLabel.trim(),
+        color: newColor,
+        git_name: newGitName.trim(),
+        git_email: newGitEmail.trim(),
+        ssh_key_path: newSshKeyPath.trim() || null,
+        is_default: newIsDefault,
+      });
+      setNewLabel("");
+      setNewGitName("");
+      setNewGitEmail("");
+      setNewSshKeyPath("");
+      setNewIsDefault(false);
+      await onAfterProviderChange(`Perfil "${created.label || created.username}" creado`);
     } catch (err) {
       setError(api.describeError(err));
     } finally {
@@ -240,6 +393,218 @@ export default function ProviderSettingsModal() {
     }
   };
 
+  const renderAccountCard = (acc: ProviderAccount, isGithub: boolean) => {
+    const isEditing = editingAccountId === acc.id;
+    const displayTitle = acc.label || acc.display_name || acc.username;
+    return (
+      <div
+        key={acc.id || acc.username}
+        className="provider-account-card"
+        data-testid={isGithub ? "github-connected-card" : "generic-account-card"}
+      >
+        <div className="provider-account-top">
+          {acc.avatar_url ? (
+            <img src={acc.avatar_url} alt={acc.username} className="provider-avatar-lg" />
+          ) : (
+            <div
+              className="provider-avatar-fallback"
+              style={acc.color ? { borderColor: acc.color, color: acc.color } : undefined}
+            >
+              {displayTitle.slice(0, 2).toUpperCase()}
+            </div>
+          )}
+          <div className="provider-account-meta">
+            <div className="provider-account-name-row">
+              {acc.color && (
+                <span
+                  className="account-color-dot"
+                  style={{ backgroundColor: acc.color }}
+                  aria-hidden="true"
+                />
+              )}
+              <strong>{displayTitle}</strong>
+              {acc.is_default && <span className="status-chip ok">Por defecto</span>}
+              {!acc.is_default && isGithub && <span className="status-chip">Conectado</span>}
+            </div>
+            <div className="dim">
+              {isGithub ? `@${acc.username}` : acc.git_name || acc.display_name}
+              {acc.git_email || acc.email ? ` · ${acc.git_email || acc.email}` : ""}
+            </div>
+            <div className="provider-account-badges">
+              <span className="provider-badge">
+                {AUTH_METHOD_LABELS[acc.auth_method] ?? acc.auth_method}
+              </span>
+              {acc.ssh_key_path && (
+                <span className="provider-badge" title={acc.ssh_key_path}>
+                  🔑 {sshKeyBasename(acc.ssh_key_path)}
+                </span>
+              )}
+              {isGithub && (
+                <span className="provider-badge muted">
+                  🔒 Windows Credential Manager
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {isEditing ? (
+          <form
+            className="account-edit-form"
+            onSubmit={(e) => void handleSaveProfile(e, acc.id)}
+          >
+            <div className="account-edit-grid">
+              <div className="pr-field">
+                <label className="pr-label" htmlFor={`edit-label-${acc.id}`}>
+                  Etiqueta (ej. Trabajo, Personal)
+                </label>
+                <input
+                  id={`edit-label-${acc.id}`}
+                  type="text"
+                  className="pr-input"
+                  placeholder="Opcional"
+                  value={editLabel}
+                  onChange={(e) => setEditLabel(e.target.value)}
+                />
+              </div>
+              <div className="pr-field">
+                <span className="pr-label">Color</span>
+                <div className="account-color-picker">
+                  {ACCOUNT_COLORS.map((hex) => (
+                    <button
+                      key={hex}
+                      type="button"
+                      className={`account-color-swatch${editColor === hex ? " active" : ""}`}
+                      style={{ backgroundColor: hex }}
+                      aria-label={`Color ${hex}`}
+                      onClick={() => setEditColor(hex)}
+                    />
+                  ))}
+                </div>
+              </div>
+              <div className="pr-field">
+                <label className="pr-label" htmlFor={`edit-name-${acc.id}`}>
+                  Git user.name
+                </label>
+                <input
+                  id={`edit-name-${acc.id}`}
+                  type="text"
+                  className="pr-input"
+                  value={editGitName}
+                  onChange={(e) => setEditGitName(e.target.value)}
+                />
+              </div>
+              <div className="pr-field">
+                <label className="pr-label" htmlFor={`edit-email-${acc.id}`}>
+                  Git user.email
+                </label>
+                <input
+                  id={`edit-email-${acc.id}`}
+                  type="email"
+                  className="pr-input"
+                  value={editGitEmail}
+                  onChange={(e) => setEditGitEmail(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="pr-field">
+              <label className="pr-label" htmlFor={`edit-ssh-${acc.id}`}>
+                Clave privada SSH (opcional)
+              </label>
+              <div className="settings-input-row">
+                <input
+                  id={`edit-ssh-${acc.id}`}
+                  type="text"
+                  className="pr-input"
+                  placeholder="C:\Users\...\.ssh\id_ed25519"
+                  value={editSshKeyPath}
+                  onChange={(e) => setEditSshKeyPath(e.target.value)}
+                />
+                {sshKeys.length > 0 && (
+                  <select
+                    aria-label="Seleccionar clave de ~/.ssh"
+                    className="pr-input account-ssh-select"
+                    value=""
+                    onChange={(e) => {
+                      if (e.target.value) setEditSshKeyPath(e.target.value);
+                    }}
+                  >
+                    <option value="">~/.ssh…</option>
+                    {sshKeys.map((k) => (
+                      <option key={k.path} value={k.path}>
+                        {k.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  type="button"
+                  className="btn-mini"
+                  onClick={() => void handlePickSshKey(setEditSshKeyPath)}
+                >
+                  Explorar…
+                </button>
+              </div>
+            </div>
+            <div className="provider-account-actions">
+              <button type="submit" className="primary-sm" disabled={busy}>
+                Guardar perfil
+              </button>
+              <button
+                type="button"
+                className="btn-mini"
+                onClick={() => setEditingAccountId(null)}
+              >
+                Cancelar
+              </button>
+            </div>
+          </form>
+        ) : (
+          <div className="provider-account-actions">
+            {isGithub && (
+              <button
+                type="button"
+                className="primary-sm"
+                onClick={() => {
+                  setOpen(false);
+                  setCloneModalOpen(true);
+                }}
+              >
+                Clonar repos
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-mini"
+              disabled={busy}
+              onClick={() => openEditorFor(acc)}
+            >
+              Editar perfil
+            </button>
+            {!acc.is_default && acc.id && (
+              <button
+                type="button"
+                className="btn-mini"
+                disabled={busy}
+                onClick={() => void handleSetDefault(acc.id)}
+              >
+                Usar por defecto
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-danger-outline"
+              disabled={busy}
+              onClick={() => void handleDisconnectAccount(acc)}
+            >
+              {isGithub ? "Desconectar" : "Eliminar"}
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="modal-backdrop" onClick={() => setOpen(false)} data-testid="settings-modal">
       <div
@@ -252,7 +617,7 @@ export default function ProviderSettingsModal() {
         <div className="pr-modal-header">
           <div className="pr-modal-title">
             <span className="pr-icon">⚡</span>
-            <span>Integraciones y Proveedores</span>
+            <span>Cuentas e Integraciones</span>
           </div>
           <button className="diff-close-btn" onClick={() => setOpen(false)} aria-label="Close">
             ✕
@@ -270,8 +635,22 @@ export default function ProviderSettingsModal() {
               setError(null);
             }}
           >
-            <span>GitHub</span>
+            <span>GitHub{githubAccounts.length > 0 ? ` (${githubAccounts.length})` : ""}</span>
             {githubConnected && <span className="provider-dot-ok" aria-label="Conectado" />}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "generic"}
+            className={`pr-provider-tab${activeTab === "generic" ? " active" : ""}`}
+            onClick={() => {
+              setActiveTab("generic");
+              setError(null);
+            }}
+          >
+            <span>
+              Perfiles Git / SSH{genericAccounts.length > 0 ? ` (${genericAccounts.length})` : ""}
+            </span>
           </button>
           <button
             type="button"
@@ -314,85 +693,48 @@ export default function ProviderSettingsModal() {
         <div className="settings-body">
           {activeTab === "github" && (
             <>
-              {githubConnected && githubSummary?.account ? (
-                <div className="provider-account-card" data-testid="github-connected-card">
-                  <div className="provider-account-top">
-                    {githubSummary.account.avatar_url ? (
-                      <img
-                        src={githubSummary.account.avatar_url}
-                        alt={githubSummary.account.username}
-                        className="provider-avatar-lg"
-                      />
-                    ) : (
-                      <div className="provider-avatar-fallback">
-                        {githubSummary.account.username.slice(0, 2).toUpperCase()}
-                      </div>
-                    )}
-                    <div className="provider-account-meta">
-                      <div className="provider-account-name-row">
-                        <strong>
-                          {githubSummary.account.display_name || githubSummary.account.username}
-                        </strong>
-                        <span className="status-chip ok">Conectado</span>
-                      </div>
-                      <div className="dim">
-                        @{githubSummary.account.username}
-                        {githubSummary.account.email ? ` · ${githubSummary.account.email}` : ""}
-                      </div>
-                      <div className="provider-account-badges">
-                        <span className="provider-badge">
-                          {AUTH_METHOD_LABELS[githubSummary.account.auth_method] ??
-                            githubSummary.account.auth_method}
-                        </span>
-                        <span className="provider-badge muted">
-                          🔒 Guardado en Windows Credential Manager
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {githubSummary.account.scopes.length > 0 && (
-                    <div className="provider-scopes">
-                      <span className="dim">Permisos:</span>
-                      {githubSummary.account.scopes.map((sc) => (
-                        <code key={sc} className="provider-scope-chip">
-                          {sc}
-                        </code>
-                      ))}
-                    </div>
-                  )}
-
-                  <div className="provider-account-actions">
+              {githubAccounts.length > 0 && (
+                <div className="accounts-list">
+                  {githubAccounts.map((acc) => renderAccountCard(acc, true))}
+                  {!showAddGithub && (
                     <button
                       type="button"
-                      className="primary-sm"
+                      className="btn-add-account"
                       onClick={() => {
-                        setOpen(false);
-                        setCloneModalOpen(true);
+                        setShowAddGithub(true);
+                        setError(null);
                       }}
                     >
-                      Explorar y clonar repositorios
+                      + Agregar otra cuenta de GitHub
                     </button>
-                    <button
-                      type="button"
-                      className="btn-danger-outline"
-                      disabled={busy}
-                      onClick={() => void handleDisconnectGithub()}
-                    >
-                      Desconectar
-                    </button>
-                  </div>
+                  )}
                 </div>
-              ) : (
+              )}
+
+              {(!githubConnected || showAddGithub) && (
                 <div className="settings-card">
                   <div className="settings-card-head">
-                    <strong>Conectar cuenta de GitHub</strong>
-                    <span className="status-chip">No conectado</span>
+                    <strong>
+                      {githubConnected
+                        ? "Agregar otra cuenta de GitHub"
+                        : "Conectar cuenta de GitHub"}
+                    </strong>
+                    {githubConnected ? (
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() => setShowAddGithub(false)}
+                      >
+                        Ocultar
+                      </button>
+                    ) : (
+                      <span className="status-chip">No conectado</span>
+                    )}
                   </div>
                   <p className="dim">
-                    Conectá tu cuenta para explorar y clonar repositorios públicos y privados, y crear
-                    Pull Requests automáticamente. El token se guarda de forma segura en Windows
-                    Credential Manager.
+                    Podés conectar varias cuentas de GitHub (ej. personal y trabajo) y asignar cada
+                    una a repositorios distintos. Los tokens se guardan en Windows Credential
+                    Manager.
                   </p>
 
                   <div className="provider-subtabs" role="tablist" aria-label="Método de conexión">
@@ -516,7 +858,23 @@ export default function ProviderSettingsModal() {
                               : "No se detectó gh CLI instalado en el sistema."}
                         </span>
                       </div>
-                      <div>
+                      <div className="settings-input-row">
+                        {ghCliAccounts.length > 1 && (
+                          <select
+                            aria-label="Cuenta de gh CLI a importar"
+                            className="pr-input"
+                            value={selectedGhUser}
+                            onChange={(e) => setSelectedGhUser(e.target.value)}
+                          >
+                            <option value="">Cuenta activa (@{githubSummary?.gh_cli_user})</option>
+                            {ghCliAccounts.map((a) => (
+                              <option key={a.username} value={a.username}>
+                                @{a.username}
+                                {a.active ? " (activa)" : ""}
+                              </option>
+                            ))}
+                          </select>
+                        )}
                         <button
                           type="button"
                           className="primary-sm"
@@ -557,6 +915,147 @@ export default function ProviderSettingsModal() {
                   )}
                 </div>
               )}
+            </>
+          )}
+
+          {activeTab === "generic" && (
+            <>
+              {genericAccounts.length > 0 && (
+                <div className="accounts-list">
+                  {genericAccounts.map((acc) => renderAccountCard(acc, false))}
+                </div>
+              )}
+
+              <form className="settings-card" onSubmit={(e) => void handleCreateGenericAccount(e)}>
+                <div className="settings-card-head">
+                  <strong>Nuevo perfil Git / SSH</strong>
+                  <span className="status-chip">Sin proveedor</span>
+                </div>
+                <p className="dim">
+                  Creá perfiles independientes con su propio <code>user.name</code>,{" "}
+                  <code>user.email</code> y clave SSH (ideal para servidores propios, GitLab/Azure
+                  por SSH o clientes corporativos).
+                </p>
+
+                <div className="account-edit-grid">
+                  <div className="pr-field">
+                    <label className="pr-label" htmlFor="generic-label">
+                      Etiqueta
+                    </label>
+                    <input
+                      id="generic-label"
+                      type="text"
+                      className="pr-input"
+                      placeholder="Ej. Trabajo, Cliente X"
+                      value={newLabel}
+                      onChange={(e) => setNewLabel(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div className="pr-field">
+                    <span className="pr-label">Color</span>
+                    <div className="account-color-picker">
+                      {ACCOUNT_COLORS.map((hex) => (
+                        <button
+                          key={hex}
+                          type="button"
+                          className={`account-color-swatch${newColor === hex ? " active" : ""}`}
+                          style={{ backgroundColor: hex }}
+                          aria-label={`Color ${hex}`}
+                          onClick={() => setNewColor(hex)}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                  <div className="pr-field">
+                    <label className="pr-label" htmlFor="generic-git-name">
+                      Git user.name
+                    </label>
+                    <input
+                      id="generic-git-name"
+                      type="text"
+                      className="pr-input"
+                      placeholder="Flavio Dev"
+                      value={newGitName}
+                      onChange={(e) => setNewGitName(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div className="pr-field">
+                    <label className="pr-label" htmlFor="generic-git-email">
+                      Git user.email
+                    </label>
+                    <input
+                      id="generic-git-email"
+                      type="email"
+                      className="pr-input"
+                      placeholder="flavio@empresa.com"
+                      value={newGitEmail}
+                      onChange={(e) => setNewGitEmail(e.target.value)}
+                      required
+                    />
+                  </div>
+                </div>
+
+                <div className="pr-field">
+                  <label className="pr-label" htmlFor="generic-ssh-key">
+                    Clave privada SSH (opcional)
+                  </label>
+                  <div className="settings-input-row">
+                    <input
+                      id="generic-ssh-key"
+                      type="text"
+                      className="pr-input"
+                      placeholder="C:\Users\...\.ssh\id_ed25519_work"
+                      value={newSshKeyPath}
+                      onChange={(e) => setNewSshKeyPath(e.target.value)}
+                    />
+                    {sshKeys.length > 0 && (
+                      <select
+                        aria-label="Seleccionar clave de ~/.ssh"
+                        className="pr-input account-ssh-select"
+                        value=""
+                        onChange={(e) => {
+                          if (e.target.value) setNewSshKeyPath(e.target.value);
+                        }}
+                      >
+                        <option value="">~/.ssh…</option>
+                        {sshKeys.map((k) => (
+                          <option key={k.path} value={k.path}>
+                            {k.name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    <button
+                      type="button"
+                      className="btn-mini"
+                      onClick={() => void handlePickSshKey(setNewSshKeyPath)}
+                    >
+                      Explorar…
+                    </button>
+                  </div>
+                </div>
+
+                <label className="account-checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={newIsDefault}
+                    onChange={(e) => setNewIsDefault(e.target.checked)}
+                  />
+                  <span>Establecer como cuenta por defecto</span>
+                </label>
+
+                <div>
+                  <button
+                    type="submit"
+                    className="primary-sm"
+                    disabled={busy || !newLabel.trim() || !newGitName.trim() || !newGitEmail.trim()}
+                  >
+                    {busy ? "Creando…" : "Crear perfil"}
+                  </button>
+                </div>
+              </form>
             </>
           )}
 

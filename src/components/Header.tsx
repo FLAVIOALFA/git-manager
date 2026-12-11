@@ -49,6 +49,10 @@ export default function Header() {
   const setSettingsOpen = useRepoStore((s) => s.setSettingsOpen);
   const setCloneModalOpen = useRepoStore((s) => s.setCloneModalOpen);
   const providers = useRepoStore((s) => s.providers);
+  const accounts = useRepoStore((s) => s.accounts);
+  const repoAccount = useRepoStore((s) => s.repoAccount);
+  const setRepoAccount = useRepoStore((s) => s.setRepoAccount);
+  const syncRepoAccountToGitConfig = useRepoStore((s) => s.syncRepoAccountToGitConfig);
   const favoriteRepos = useRepoStore((s) => s.favoriteRepos);
   const toggleFavoriteRepo = useRepoStore((s) => s.toggleFavoriteRepo);
   const runAction = useRepoStore((s) => s.runAction);
@@ -64,6 +68,8 @@ export default function Header() {
   const [branchPrompt, setBranchPrompt] = useState(false);
   const [addRepoMenuOpen, setAddRepoMenuOpen] = useState(false);
   const [addMenuPos, setAddMenuPos] = useState<{ top: number; left: number } | null>(null);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [accountMenuPos, setAccountMenuPos] = useState<{ top: number; right: number } | null>(null);
   const [recentRepos, setRecentRepos] = useState<string[]>([]);
   const [repoFilter, setRepoFilter] = useState("");
   const [repoActiveIdx, setRepoActiveIdx] = useState(0);
@@ -81,6 +87,8 @@ export default function Header() {
   const pullPushBtnRef = useRef<HTMLButtonElement>(null);
   const addButtonRef = useRef<HTMLButtonElement>(null);
   const addMenuPopoverRef = useRef<HTMLDivElement>(null);
+  const accountButtonRef = useRef<HTMLButtonElement>(null);
+  const accountMenuPopoverRef = useRef<HTMLDivElement>(null);
   const repoSearchInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -145,6 +153,40 @@ export default function Header() {
       window.removeEventListener("resize", updatePos);
     };
   }, [addRepoMenuOpen]);
+
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    const updatePos = () => {
+      const rect = accountButtonRef.current?.getBoundingClientRect();
+      if (!rect) {
+        setAccountMenuPos({ top: 44, right: 16 });
+        return;
+      }
+      const right = Math.max(8, window.innerWidth - rect.right);
+      setAccountMenuPos({ top: rect.bottom + 4, right });
+    };
+    updatePos();
+    const onOutside = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        !accountButtonRef.current?.contains(target) &&
+        !accountMenuPopoverRef.current?.contains(target)
+      ) {
+        setAccountMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setAccountMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onOutside);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("resize", updatePos);
+    return () => {
+      window.removeEventListener("mousedown", onOutside);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("resize", updatePos);
+    };
+  }, [accountMenuOpen]);
 
   const suggestedRepos = useMemo(() => {
     const seen = new Set<string>();
@@ -664,29 +706,210 @@ export default function Header() {
           </button>
           {(() => {
             const gh = providers.find((p) => p.id === "github");
-            const ghAcc = gh?.connected ? gh.account : null;
+            const fallbackAcc = gh?.connected ? gh.account : null;
+            const activeAcc = repoAccount?.account ?? fallbackAcc;
+            const source = repoAccount?.source ?? (activeAcc ? "default" : "none");
+            const allAccounts =
+              accounts.length > 0
+                ? accounts
+                : gh?.accounts && gh.accounts.length > 0
+                  ? gh.accounts
+                  : fallbackAcc
+                    ? [fallbackAcc]
+                    : [];
+            const pillLabel = activeAcc
+              ? activeAcc.label ||
+                (activeAcc.provider === "github"
+                  ? `@${activeAcc.username}`
+                  : activeAcc.git_name || activeAcc.username)
+              : "Cuentas";
+            const sourceTag =
+              source === "auto_remote" || source === "auto_email"
+                ? "Auto"
+                : source === "default"
+                  ? "Def"
+                  : null;
+            const accEmail = activeAcc?.git_email || activeAcc?.email || null;
+            const localDiffers = Boolean(
+              activeAcc &&
+                accEmail &&
+                repoAccount?.local_git_email &&
+                repoAccount.local_git_email.toLowerCase() !== accEmail.toLowerCase(),
+            );
             return (
-              <button
-                type="button"
-                className={`tb-provider-pill${ghAcc ? " connected" : ""}`}
-                title={
-                  ghAcc
-                    ? `Conectado a GitHub como @${ghAcc.username} — click para gestionar`
-                    : "Conectar cuenta de GitHub"
-                }
-                onClick={() => setSettingsOpen(true)}
-              >
-                {ghAcc?.avatar_url ? (
-                  <img
-                    src={ghAcc.avatar_url}
-                    alt={ghAcc.username}
-                    className="provider-avatar-xs"
-                  />
-                ) : (
-                  <span className={`provider-status-dot${ghAcc ? " ok" : ""}`} aria-hidden="true" />
-                )}
-                <span>{ghAcc ? `@${ghAcc.username}` : "GitHub"}</span>
-              </button>
+              <>
+                <button
+                  ref={accountButtonRef}
+                  type="button"
+                  className={`tb-provider-pill${activeAcc ? " connected" : ""}`}
+                  data-testid="repo-account-pill"
+                  title={
+                    activeAcc
+                      ? `Cuenta activa para ${repo.name}: ${pillLabel}${accEmail ? ` (${accEmail})` : ""} — click para cambiar`
+                      : "Conectar o gestionar cuentas"
+                  }
+                  aria-expanded={accountMenuOpen}
+                  onClick={() => {
+                    if (allAccounts.length === 0 && !activeAcc) {
+                      setSettingsOpen(true);
+                    } else {
+                      setAccountMenuOpen((v) => !v);
+                    }
+                  }}
+                >
+                  {activeAcc?.color ? (
+                    <span
+                      className="account-color-dot"
+                      style={{ backgroundColor: activeAcc.color }}
+                      aria-hidden="true"
+                    />
+                  ) : activeAcc?.avatar_url ? (
+                    <img
+                      src={activeAcc.avatar_url}
+                      alt={activeAcc.username}
+                      className="provider-avatar-xs"
+                    />
+                  ) : (
+                    <span
+                      className={`provider-status-dot${activeAcc ? " ok" : ""}`}
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span>{pillLabel}</span>
+                  {sourceTag && <span className="account-source-tag">{sourceTag}</span>}
+                </button>
+                {accountMenuOpen &&
+                  accountMenuPos &&
+                  createPortal(
+                    <div
+                      ref={accountMenuPopoverRef}
+                      className="gk-popover account-switcher-popover"
+                      role="menu"
+                      aria-label="Cuenta del repositorio"
+                      data-testid="account-switcher-popover"
+                      style={{ top: accountMenuPos.top, right: accountMenuPos.right }}
+                    >
+                      <div className="account-switcher-head">
+                        <span className="account-switcher-title">Cuenta para {repo.name}</span>
+                        <span className="account-switcher-source">
+                          {source === "explicit"
+                            ? "Vinculada"
+                            : source === "auto_remote"
+                              ? "Auto (remoto)"
+                              : source === "auto_email"
+                                ? "Auto (email)"
+                                : source === "default"
+                                  ? "Por defecto"
+                                  : "Sin asignar"}
+                        </span>
+                      </div>
+
+                      {activeAcc && (
+                        <div className="account-switcher-active-info">
+                          <div className="account-switcher-identity">
+                            <strong>
+                              {activeAcc.git_name || activeAcc.display_name || activeAcc.username}
+                            </strong>
+                            {accEmail && <span className="dim">&lt;{accEmail}&gt;</span>}
+                          </div>
+                          {activeAcc.ssh_key_path && (
+                            <div className="dim account-switcher-ssh" title={activeAcc.ssh_key_path}>
+                              🔑 {activeAcc.ssh_key_path.split(/[\\/]/).pop()}
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            className="btn-mini account-sync-btn"
+                            onClick={() => {
+                              setAccountMenuOpen(false);
+                              void syncRepoAccountToGitConfig();
+                            }}
+                          >
+                            {localDiffers
+                              ? "Sincronizar con .git/config (difiere)"
+                              : "Sincronizar con .git/config"}
+                          </button>
+                        </div>
+                      )}
+
+                      <div className="account-switcher-list">
+                        {allAccounts.map((acc) => {
+                          const selected = activeAcc?.id === acc.id;
+                          const label =
+                            acc.label ||
+                            (acc.provider === "github"
+                              ? `@${acc.username}`
+                              : acc.git_name || acc.username);
+                          return (
+                            <button
+                              key={acc.id || acc.username}
+                              type="button"
+                              role="menuitem"
+                              className={`account-switcher-item${selected ? " active" : ""}`}
+                              onClick={() => {
+                                setAccountMenuOpen(false);
+                                void setRepoAccount(acc.id, false);
+                              }}
+                            >
+                              <span
+                                className="account-color-dot"
+                                style={{
+                                  backgroundColor:
+                                    acc.color || (acc.provider === "github" ? "#2ecc71" : "#38bdf8"),
+                                }}
+                                aria-hidden="true"
+                              />
+                              <span className="account-switcher-item-meta">
+                                <span className="account-switcher-item-name">
+                                  {label}
+                                  {acc.is_default && (
+                                    <span className="account-source-tag">Def</span>
+                                  )}
+                                </span>
+                                <span className="dim account-switcher-item-sub">
+                                  {acc.provider === "github" ? `@${acc.username}` : "Git / SSH"}
+                                  {acc.git_email || acc.email
+                                    ? ` · ${acc.git_email || acc.email}`
+                                    : ""}
+                                </span>
+                              </span>
+                              {selected && <span className="account-check">✓</span>}
+                            </button>
+                          );
+                        })}
+                        {source === "explicit" && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="account-switcher-item muted"
+                            onClick={() => {
+                              setAccountMenuOpen(false);
+                              void setRepoAccount(null, false);
+                            }}
+                          >
+                            <span>Usar auto-detección / por defecto</span>
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="repo-switcher-footer">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="repo-add-menu-item repo-switcher-action"
+                          onClick={() => {
+                            setAccountMenuOpen(false);
+                            setSettingsOpen(true);
+                          }}
+                        >
+                          <SettingsIcon size={13.5} />
+                          <span>Gestionar cuentas…</span>
+                        </button>
+                      </div>
+                    </div>,
+                    document.body,
+                  )}
+              </>
             );
           })()}
           <button

@@ -3,18 +3,72 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
 use crate::error::AppError;
+use crate::providers::clone::base64_encode;
 
-/// Single place where every git process is configured.
-fn git_command(repo: &Path, args: &[&str]) -> Command {
-    git_command_opts(repo, args, true)
+/// Per-operation authentication and commit identity context derived from the repo's resolved account.
+#[derive(Clone, Debug, Default)]
+pub struct GitAuthContext {
+    pub github_token: Option<String>,
+    pub ssh_key_path: Option<String>,
+    pub git_name: Option<String>,
+    pub git_email: Option<String>,
 }
 
-fn git_command_opts(repo: &Path, args: &[&str], read_only: bool) -> Command {
+/// Builds a `GIT_SSH_COMMAND` string that forces OpenSSH to use only `key_path`.
+pub fn build_ssh_command(key_path: &str) -> Option<String> {
+    let trimmed = key_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Forward slashes avoid backslash-escape issues inside OpenSSH on Windows.
+    let normalized = trimmed.replace('\\', "/").replace('"', "\\\"");
+    Some(format!("ssh -i \"{normalized}\" -o IdentitiesOnly=yes"))
+}
+
+/// Builds the GitHub HTTP Basic extraHeader config value (`x-access-token:<tok>`).
+pub fn github_extra_header_config(token: &str) -> Option<String> {
+    let tok = token.trim();
+    if tok.is_empty() {
+        return None;
+    }
+    let encoded = base64_encode(format!("x-access-token:{tok}").as_bytes());
+    Some(format!("http.https://github.com/.extraHeader=AUTHORIZATION: basic {encoded}"))
+}
+
+fn repo_has_github_https_remote(repo: &Path) -> bool {
+    let Ok(out) = run_git(repo, &["remote", "-v"]) else {
+        return false;
+    };
+    out.lines().any(|line| {
+        line.split_whitespace()
+            .nth(1)
+            .is_some_and(|url| url.trim().to_ascii_lowercase().starts_with("https://github.com/"))
+    })
+}
+
+fn git_command_with_auth(
+    repo: &Path,
+    args: &[&str],
+    read_only: bool,
+    auth: Option<&GitAuthContext>,
+) -> Command {
     let mut cmd = Command::new("git");
-    // Global `-c` before the subcommand: user config must not inject gpg output into
-    // log/show records. GIT_OPTIONAL_LOCKS=0: background `git status` must never take
-    // `.git/index.lock` (it would race with the user's own git commands).
-    cmd.args(["-c", "log.showSignature=false"]).arg("-C").arg(repo).args(args);
+    cmd.args(["-c", "log.showSignature=false"]);
+    if let Some(ctx) = auth {
+        if let Some(tok) = ctx.github_token.as_deref() {
+            if repo_has_github_https_remote(repo) {
+                if let Some(hdr) = github_extra_header_config(tok) {
+                    // Disable global credential helper (e.g. Windows GCM) so it does not
+                    // override the repo's bound GitHub account token.
+                    cmd.args(["-c", "credential.helper=", "-c", &hdr]);
+                }
+            }
+        }
+        if let Some(ssh_cmd) = ctx.ssh_key_path.as_deref().and_then(build_ssh_command) {
+            cmd.env("GIT_SSH_COMMAND", ssh_cmd);
+        }
+    }
+    cmd.arg("-C").arg(repo).args(args);
     // Never hang waiting for interactive terminal credentials in background/GUI git calls.
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     if read_only {
@@ -26,6 +80,15 @@ fn git_command_opts(repo: &Path, args: &[&str], read_only: bool) -> Command {
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
     cmd
+}
+
+/// Single place where every git process is configured.
+fn git_command(repo: &Path, args: &[&str]) -> Command {
+    git_command_with_auth(repo, args, true, None)
+}
+
+fn git_command_opts(repo: &Path, args: &[&str], read_only: bool) -> Command {
+    git_command_with_auth(repo, args, read_only, None)
 }
 
 fn map_spawn_err(e: io::Error) -> AppError {
@@ -49,7 +112,18 @@ pub fn run_git(repo: &Path, args: &[&str]) -> Result<String, AppError> {
 
 /// Runs a mutating git command to completion; returns stdout (lossy UTF-8).
 pub fn run_git_write(repo: &Path, args: &[&str]) -> Result<String, AppError> {
-    let output = git_command_opts(repo, args, false).output().map_err(map_spawn_err)?;
+    run_git_write_with_auth(repo, args, None)
+}
+
+/// Runs a mutating/remote git command with optional per-account HTTPS/SSH auth.
+pub fn run_git_write_with_auth(
+    repo: &Path,
+    args: &[&str],
+    auth: Option<&GitAuthContext>,
+) -> Result<String, AppError> {
+    let output = git_command_with_auth(repo, args, false, auth)
+        .output()
+        .map_err(map_spawn_err)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -79,8 +153,35 @@ pub fn run_git_raw(repo: &Path, args: &[&str]) -> Result<GitRawOutput, AppError>
 
 /// Runs a mutating git command with data piped to stdin (e.g. `git apply --cached`).
 pub fn run_git_with_stdin(repo: &Path, args: &[&str], stdin_data: &[u8]) -> Result<String, AppError> {
+    run_git_with_stdin_and_identity(repo, args, stdin_data, None, None)
+}
+
+/// Runs a mutating git command with stdin data and optional per-command `user.name`/`user.email`.
+pub fn run_git_with_stdin_and_identity(
+    repo: &Path,
+    args: &[&str],
+    stdin_data: &[u8],
+    git_name: Option<&str>,
+    git_email: Option<&str>,
+) -> Result<String, AppError> {
     use std::io::Write;
-    let mut child = git_command_opts(repo, args, false)
+    let mut cmd = Command::new("git");
+    cmd.args(["-c", "log.showSignature=false"]);
+    if let Some(name) = git_name.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["-c", &format!("user.name={name}")]);
+    }
+    if let Some(email) = git_email.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["-c", &format!("user.email={email}")]);
+    }
+    cmd.arg("-C").arg(repo).args(args);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -98,6 +199,34 @@ pub fn run_git_with_stdin(repo: &Path, args: &[&str], stdin_data: &[u8]) -> Resu
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Reads repo-local `.git/config` `user.name` and `user.email` (ignoring global config).
+pub fn read_local_git_identity(repo: &Path) -> (Option<String>, Option<String>) {
+    let name = run_git(repo, &["config", "--local", "--get", "user.name"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let email = run_git(repo, &["config", "--local", "--get", "user.email"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    (name, email)
+}
+
+/// Writes `user.name` and `user.email` into the repo's local `.git/config`.
+pub fn sync_local_git_identity(
+    repo: &Path,
+    git_name: Option<&str>,
+    git_email: Option<&str>,
+) -> Result<(), AppError> {
+    if let Some(name) = git_name.map(str::trim).filter(|s| !s.is_empty()) {
+        run_git_write(repo, &["config", "--local", "user.name", name])?;
+    }
+    if let Some(email) = git_email.map(str::trim).filter(|s| !s.is_empty()) {
+        run_git_write(repo, &["config", "--local", "user.email", email])?;
+    }
+    Ok(())
 }
 
 /// Spawns git with piped stdout, for streaming consumers.

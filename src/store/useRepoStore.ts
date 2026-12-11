@@ -5,11 +5,13 @@ import type {
   GraphPage,
   GraphRowDto,
   MergeOutcome,
+  ProviderAccount,
   ProviderSummary,
   PullRequestItem,
   RefInfo,
   RefKind,
   RepoInfo,
+  ResolvedRepoAccount,
   StashEntry,
   UndoState,
   WorkingTreeDetail,
@@ -259,6 +261,8 @@ interface RepoState {
   settingsOpen: boolean;
   cloneModalOpen: boolean;
   providers: ProviderSummary[];
+  accounts: ProviderAccount[];
+  repoAccount: ResolvedRepoAccount | null;
   providersLoading: boolean;
   toasts: ToastMessage[];
   autoFetchIntervalSec: number;
@@ -294,6 +298,9 @@ interface RepoState {
   setSettingsOpen(open: boolean): void;
   setCloneModalOpen(open: boolean): void;
   refreshProviders(): Promise<void>;
+  refreshRepoAccount(): Promise<void>;
+  setRepoAccount(accountId: string | null, syncGitConfig?: boolean): Promise<void>;
+  syncRepoAccountToGitConfig(): Promise<void>;
   setConflictViewOpen(open: boolean): void;
   showToast(message: string, kind?: ToastKind, urlOrOptions?: string | ToastOptions): number;
   dismissToast(id?: number): void;
@@ -342,6 +349,7 @@ const initialRepoData = {
   prModal: null as { open: boolean; fromBranch?: string; toBranch?: string } | null,
   pinnedHighlight: null as HighlightTarget | null,
   favoriteBranches: [] as string[],
+  repoAccount: null as ResolvedRepoAccount | null,
   autoFetching: false,
   lastFetchedAt: null as number | null,
 };
@@ -350,6 +358,15 @@ const codeOf = (e: unknown): string | null => {
   const c = (e as { code?: unknown } | null)?.code;
   return typeof c === "string" ? c : null;
 };
+
+function safeApiFn<K extends keyof typeof api>(key: K): (typeof api)[K] | null {
+  try {
+    const fn = api[key];
+    return typeof fn === "function" ? fn : null;
+  } catch {
+    return null;
+  }
+}
 
 let inflight: Promise<void> | null = null;
 let autoFetchInflight: Promise<boolean> | null = null;
@@ -362,6 +379,7 @@ export const useRepoStore = create<RepoState>((set, get) => ({
   settingsOpen: false,
   cloneModalOpen: false,
   providers: [],
+  accounts: [],
   providersLoading: false,
   toasts: [],
   autoFetchIntervalSec: loadAutoFetchIntervalSec(),
@@ -488,15 +506,81 @@ export const useRepoStore = create<RepoState>((set, get) => ({
   },
 
   async refreshProviders() {
-    if (typeof api.listProviders !== "function") return;
+    const listProvidersFn = safeApiFn("listProviders");
+    if (!listProvidersFn) return;
     set({ providersLoading: true });
     try {
-      const providers = await api.listProviders();
-      set({ providers });
+      const listAccountsFn = safeApiFn("listAccounts");
+      const [providers, accounts] = await Promise.all([
+        listProvidersFn(),
+        listAccountsFn ? listAccountsFn().catch(() => null) : Promise.resolve(null),
+      ]);
+      const fallbackAccounts = providers.flatMap((p) =>
+        p.accounts && p.accounts.length > 0 ? p.accounts : p.account ? [p.account] : [],
+      );
+      set({
+        providers,
+        accounts: accounts ?? fallbackAccounts,
+      });
+      if (get().repo) {
+        void get().refreshRepoAccount();
+      }
     } catch {
       // keep previous state on transient errors
     } finally {
       set({ providersLoading: false });
+    }
+  },
+
+  async refreshRepoAccount() {
+    const getRepoAccountFn = safeApiFn("getRepoAccount");
+    if (!get().repo || !getRepoAccountFn) return;
+    const epoch = get().epoch;
+    try {
+      const resolved = await getRepoAccountFn();
+      if (get().epoch === epoch) {
+        set({ repoAccount: resolved });
+      }
+    } catch {
+      // ignore transient errors
+    }
+  },
+
+  async setRepoAccount(accountId, syncGitConfig = false) {
+    const setRepoAccountFn = safeApiFn("setRepoAccount");
+    if (!get().repo || !setRepoAccountFn) return;
+    const epoch = get().epoch;
+    try {
+      const resolved = await setRepoAccountFn(accountId, syncGitConfig);
+      if (get().epoch === epoch) {
+        set({ repoAccount: resolved });
+        const acc = resolved.account;
+        const label = acc ? (acc.label || `@${acc.username}`) : "Sin cuenta";
+        get().showToast(
+          accountId
+            ? `Cuenta del repositorio: ${label}${syncGitConfig ? " (sincronizada en .git/config)" : ""}`
+            : `Vínculo manual eliminado (${label})`,
+          "ok",
+        );
+        void get().refreshPullRequests();
+      }
+    } catch (e) {
+      get().showToast(api.describeError(e), "error");
+    }
+  },
+
+  async syncRepoAccountToGitConfig() {
+    const syncFn = safeApiFn("syncRepoAccountToGitConfig");
+    if (!get().repo || !syncFn) return;
+    const epoch = get().epoch;
+    try {
+      const resolved = await syncFn();
+      if (get().epoch === epoch) {
+        set({ repoAccount: resolved });
+        get().showToast("Identidad Git sincronizada en .git/config", "ok");
+      }
+    } catch (e) {
+      get().showToast(api.describeError(e), "error");
     }
   },
 
@@ -616,6 +700,14 @@ export const useRepoStore = create<RepoState>((set, get) => ({
       Promise.resolve(api.getUndoState?.()).then((undoState) => {
         if (get().epoch === epoch && undoState) set({ undoState });
       }),
+      (() => {
+        const fn = safeApiFn("getRepoAccount");
+        return fn
+          ? Promise.resolve(fn()).then((repoAccount) => {
+              if (get().epoch === epoch && repoAccount) set({ repoAccount });
+            })
+          : Promise.resolve();
+      })(),
     ]);
 
     await get().loadMore();

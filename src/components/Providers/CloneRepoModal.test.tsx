@@ -73,6 +73,7 @@ const connectedProviders = [
     supported: true,
     connected: true,
     account: {
+      id: "github:flavio",
       provider: "github",
       username: "flavio",
       display_name: "Flavio",
@@ -81,7 +82,22 @@ const connectedProviders = [
       profile_url: null,
       auth_method: "pat",
       scopes: ["repo"],
+      is_default: true,
     },
+    accounts: [
+      {
+        id: "github:flavio",
+        provider: "github",
+        username: "flavio",
+        display_name: "Flavio",
+        email: null,
+        avatar_url: null,
+        profile_url: null,
+        auth_method: "pat",
+        scopes: ["repo"],
+        is_default: true,
+      },
+    ],
     gh_cli_available: false,
     gh_cli_authenticated: false,
     gh_cli_user: null,
@@ -112,8 +128,8 @@ describe("CloneRepoModal", () => {
   });
 
   it("prompts to connect GitHub when disconnected", async () => {
-    const disconnected = [{ ...connectedProviders[0], connected: false, account: null }];
-    useRepoStore.setState({ providers: disconnected });
+    const disconnected = [{ ...connectedProviders[0], connected: false, account: null, accounts: [] }];
+    useRepoStore.setState({ providers: disconnected, accounts: [] });
     vi.mocked(api.listProviders).mockResolvedValue(disconnected);
 
     render(<CloneRepoModal />);
@@ -152,12 +168,46 @@ describe("CloneRepoModal", () => {
     await waitFor(() =>
       expect(api.cloneRepository).toHaveBeenCalledWith({
         provider: "github",
+        account_id: "github:flavio",
         url: "git@github.com:flavio/kraken-clone.git",
         destination_parent: "D:\\repos",
         folder_name: "kraken-clone",
       }),
     );
     expect(openRepoSpy).toHaveBeenCalledWith("D:\\repos\\kraken-clone");
+  });
+
+  it("switches between multiple GitHub accounts when listing and cloning repos", async () => {
+    const workAccount = {
+      id: "github:flavio-work",
+      provider: "github",
+      username: "flavio-work",
+      display_name: "Flavio Work",
+      email: "flavio@work.com",
+      avatar_url: null,
+      profile_url: null,
+      auth_method: "pat",
+      scopes: ["repo"],
+      label: "Trabajo",
+      is_default: false,
+    };
+    const multiProviders = [
+      {
+        ...connectedProviders[0],
+        accounts: [connectedProviders[0].accounts[0], workAccount],
+      },
+    ];
+    useRepoStore.setState({ providers: multiProviders });
+    vi.mocked(api.listProviders).mockResolvedValue(multiProviders);
+
+    render(<CloneRepoModal />);
+
+    const selector = await screen.findByLabelText("Cuenta de GitHub");
+    fireEvent.change(selector, { target: { value: "github:flavio-work" } });
+
+    await waitFor(() =>
+      expect(api.listProviderRepos).toHaveBeenCalledWith("github", "github:flavio-work"),
+    );
   });
 
   it("supports cloning from manual URL tab", async () => {

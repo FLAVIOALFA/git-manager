@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
-use crate::git::runner::{run_git, run_git_write};
+use crate::git::runner::{GitAuthContext, run_git, run_git_write_with_auth};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct RemoteRepoInfo {
@@ -341,7 +341,38 @@ pub fn list_pull_requests(repo: &Path, tokens: &ProviderTokens) -> Result<Vec<Pu
     };
 
     if remote.provider == "github" {
-        // Prefer gh CLI if authenticated
+        // Prefer the repo's resolved GitHub account token directly via REST API
+        // so multi-account repos never leak to a different global `gh` CLI session.
+        if let Some(token) = &tokens.github {
+            let url = format!("https://api.github.com/repos/{}/pulls?state=open&per_page=30", remote.full_name);
+            let raw = run_curl_json(
+                "GET",
+                &url,
+                &[
+                    ("Authorization", format!("Bearer {token}")),
+                    ("Accept", "application/vnd.github+json".into()),
+                    ("User-Agent", "kraken-clone".into()),
+                ],
+                None,
+            )?;
+            let vals: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap_or_default();
+            return Ok(vals
+                .into_iter()
+                .map(|v| PullRequestItem {
+                    number: v["number"].as_u64().unwrap_or(0),
+                    title: v["title"].as_str().unwrap_or("").to_string(),
+                    state: v["state"].as_str().unwrap_or("open").to_uppercase(),
+                    is_draft: v["draft"].as_bool().unwrap_or(false),
+                    url: v["html_url"].as_str().unwrap_or("").to_string(),
+                    author: v["user"]["login"].as_str().unwrap_or("").to_string(),
+                    head_branch: v["head"]["ref"].as_str().unwrap_or("").to_string(),
+                    base_branch: v["base"]["ref"].as_str().unwrap_or("").to_string(),
+                    updated_at: v["updated_at"].as_str().unwrap_or("").to_string(),
+                })
+                .collect());
+        }
+
+        // Fallback to gh CLI only when no GitHub account token is bound/resolved for this repo
         let out = hidden_cmd("gh")
             .current_dir(repo)
             .args([
@@ -373,36 +404,6 @@ pub fn list_pull_requests(repo: &Path, tokens: &ProviderTokens) -> Result<Vec<Pu
                         .collect());
                 }
             }
-        }
-
-        // Fallback to GitHub PAT
-        if let Some(token) = &tokens.github {
-            let url = format!("https://api.github.com/repos/{}/pulls?state=open&per_page=30", remote.full_name);
-            let raw = run_curl_json(
-                "GET",
-                &url,
-                &[
-                    ("Authorization", format!("Bearer {token}")),
-                    ("Accept", "application/vnd.github+json".into()),
-                    ("User-Agent", "kraken-clone".into()),
-                ],
-                None,
-            )?;
-            let vals: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap_or_default();
-            return Ok(vals
-                .into_iter()
-                .map(|v| PullRequestItem {
-                    number: v["number"].as_u64().unwrap_or(0),
-                    title: v["title"].as_str().unwrap_or("").to_string(),
-                    state: v["state"].as_str().unwrap_or("open").to_uppercase(),
-                    is_draft: v["draft"].as_bool().unwrap_or(false),
-                    url: v["html_url"].as_str().unwrap_or("").to_string(),
-                    author: v["user"]["login"].as_str().unwrap_or("").to_string(),
-                    head_branch: v["head"]["ref"].as_str().unwrap_or("").to_string(),
-                    base_branch: v["base"]["ref"].as_str().unwrap_or("").to_string(),
-                    updated_at: v["updated_at"].as_str().unwrap_or("").to_string(),
-                })
-                .collect());
         }
     } else if remote.provider == "gitlab" {
         if let Some(token) = &tokens.gitlab {
@@ -464,6 +465,7 @@ pub fn create_pull_request(
     repo: &Path,
     req: &CreatePrRequest,
     tokens: &ProviderTokens,
+    auth: Option<&GitAuthContext>,
 ) -> Result<CreatePrResult, AppError> {
     if req.title.trim().is_empty() {
         return Err(AppError::GitFailed { stderr: "Pull request title is required".into() });
@@ -477,11 +479,40 @@ pub fn create_pull_request(
     // Best-effort push source branch if it exists locally so PR creation succeeds smoothly
     let local_exists = run_git(repo, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{from_branch}")]).is_ok();
     if local_exists {
-        let _ = run_git_write(repo, &["push", "-u", "origin", &from_branch]);
+        let _ = run_git_write_with_auth(repo, &["push", "-u", "origin", &from_branch], auth);
     }
 
     if req.provider == "github" {
-        // Try gh CLI first
+        // Prefer the repo's resolved GitHub account token directly via REST API
+        if let Some(token) = &tokens.github {
+            let repo_slug = req.to_repo.trim();
+            let url = format!("https://api.github.com/repos/{repo_slug}/pulls");
+            let payload = serde_json::json!({
+                "title": req.title.trim(),
+                "body": req.description,
+                "head": from_branch,
+                "base": to_branch,
+                "draft": req.draft,
+            });
+            let raw = run_curl_json(
+                "POST",
+                &url,
+                &[
+                    ("Authorization", format!("Bearer {token}")),
+                    ("Accept", "application/vnd.github+json".into()),
+                    ("User-Agent", "kraken-clone".into()),
+                ],
+                Some(&payload.to_string()),
+            )?;
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+            return Ok(CreatePrResult {
+                number: v["number"].as_u64(),
+                url: v["html_url"].as_str().unwrap_or("").to_string(),
+                title: req.title.trim().to_string(),
+            });
+        }
+
+        // Fallback to gh CLI when no GitHub account token is resolved for this repo
         let mut args = vec![
             "pr".to_string(),
             "create".to_string(),
@@ -512,46 +543,14 @@ pub fn create_pull_request(
                     title: req.title.trim().to_string(),
                 });
             }
-            // If gh failed and we don't have a PAT, surface gh's error clearly
-            if tokens.github.is_none() {
-                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                return Err(AppError::GitFailed {
-                    stderr: if err.is_empty() { "gh pr create failed".into() } else { err },
-                });
-            }
-        }
-
-        // GitHub REST API with PAT
-        if let Some(token) = &tokens.github {
-            let repo_slug = req.to_repo.trim();
-            let url = format!("https://api.github.com/repos/{repo_slug}/pulls");
-            let payload = serde_json::json!({
-                "title": req.title.trim(),
-                "body": req.description,
-                "head": from_branch,
-                "base": to_branch,
-                "draft": req.draft,
-            });
-            let raw = run_curl_json(
-                "POST",
-                &url,
-                &[
-                    ("Authorization", format!("Bearer {token}")),
-                    ("Accept", "application/vnd.github+json".into()),
-                    ("User-Agent", "kraken-clone".into()),
-                ],
-                Some(&payload.to_string()),
-            )?;
-            let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
-            return Ok(CreatePrResult {
-                number: v["number"].as_u64(),
-                url: v["html_url"].as_str().unwrap_or("").to_string(),
-                title: req.title.trim().to_string(),
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            return Err(AppError::GitFailed {
+                stderr: if err.is_empty() { "gh pr create failed".into() } else { err },
             });
         }
 
         return Err(AppError::GitFailed {
-            stderr: "GitHub authentication required: sign in with `gh auth login` or add a GitHub PAT in Settings.".into(),
+            stderr: "GitHub authentication required: connect a GitHub account in Settings or sign in with `gh auth login`.".into(),
         });
     }
 

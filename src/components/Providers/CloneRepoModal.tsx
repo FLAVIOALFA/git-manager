@@ -1,7 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useMemo, useState } from "react";
 import * as api from "../../api/git";
-import type { RemoteRepository } from "../../api/types";
+import type { ProviderAccount, RemoteRepository } from "../../api/types";
 import { useRepoStore } from "../../store/useRepoStore";
 
 type CloneTab = "github" | "url";
@@ -32,6 +32,7 @@ export default function CloneRepoModal() {
   const setOpen = useRepoStore((s) => s.setCloneModalOpen);
   const setSettingsOpen = useRepoStore((s) => s.setSettingsOpen);
   const providers = useRepoStore((s) => s.providers);
+  const accounts = useRepoStore((s) => s.accounts);
   const refreshProviders = useRepoStore((s) => s.refreshProviders);
   const openRepo = useRepoStore((s) => s.openRepo);
   const showToast = useRepoStore((s) => s.showToast);
@@ -45,6 +46,8 @@ export default function CloneRepoModal() {
   const [ownerFilter, setOwnerFilter] = useState<OwnerFilter>("all");
   const [visFilter, setVisFilter] = useState<VisibilityFilter>("all");
   const [selectedRepoId, setSelectedRepoId] = useState<string | null>(null);
+  const [selectedGithubAccountId, setSelectedGithubAccountId] = useState<string>("");
+  const [manualAccountId, setManualAccountId] = useState<string>("");
 
   const [manualUrl, setManualUrl] = useState("");
   const [protocol, setProtocol] = useState<"https" | "ssh">("https");
@@ -56,13 +59,29 @@ export default function CloneRepoModal() {
   const [cloneError, setCloneError] = useState<string | null>(null);
 
   const github = providers.find((p) => p.id === "github");
-  const githubConnected = Boolean(github?.connected && github.account);
+  const githubAccounts: ProviderAccount[] =
+    github?.accounts && github.accounts.length > 0
+      ? github.accounts
+      : github?.connected && github.account
+        ? [github.account]
+        : [];
+  const githubConnected = githubAccounts.length > 0;
+  const activeGithubAccount =
+    githubAccounts.find((a) => a.id && a.id === selectedGithubAccountId) ??
+    githubAccounts.find((a) => a.is_default) ??
+    githubAccounts[0] ??
+    null;
 
-  const loadGithubRepos = async () => {
+  const allAccounts: ProviderAccount[] =
+    accounts.length > 0 ? accounts : githubAccounts;
+
+  const loadGithubRepos = async (accountId?: string | null) => {
     setLoadingRepos(true);
     setRepoError(null);
     try {
-      const list = await api.listProviderRepos("github");
+      const list = accountId
+        ? await api.listProviderRepos("github", accountId)
+        : await api.listProviderRepos("github");
       setRepos(list);
     } catch (err) {
       setRepoError(api.describeError(err));
@@ -90,8 +109,9 @@ export default function CloneRepoModal() {
 
   useEffect(() => {
     if (!open || tab !== "github" || !githubConnected) return;
-    void loadGithubRepos();
-  }, [open, tab, githubConnected]);
+    setSelectedRepoId(null);
+    void loadGithubRepos(activeGithubAccount?.id ?? null);
+  }, [open, tab, githubConnected, activeGithubAccount?.id]);
 
   useEffect(() => {
     if (!open) return;
@@ -180,12 +200,18 @@ export default function CloneRepoModal() {
     setCloneError(null);
     setProgressLine("Clonando repositorio…");
     try {
-      const result = await api.cloneRepository({
+      const chosenAccountId =
+        tab === "github"
+          ? (activeGithubAccount?.id || undefined)
+          : (manualAccountId || undefined);
+      const reqPayload = {
         provider: tab === "github" ? "github" : null,
+        ...(chosenAccountId ? { account_id: chosenAccountId } : {}),
         url: effectiveUrl,
         destination_parent: destParent.trim(),
         folder_name: folderName.trim(),
-      });
+      };
+      const result = await api.cloneRepository(reqPayload);
       setOpen(false);
       showToast(`Repositorio clonado: ${result.name}`, "ok");
       await openRepo(result.path);
@@ -284,14 +310,33 @@ export default function CloneRepoModal() {
               <div className="clone-github-pane">
                 <div className="clone-toolbar">
                   <div className="clone-account-pill">
-                    {github?.account?.avatar_url && (
+                    {activeGithubAccount?.avatar_url && (
                       <img
-                        src={github.account.avatar_url}
-                        alt={github.account.username}
+                        src={activeGithubAccount.avatar_url}
+                        alt={activeGithubAccount.username}
                         className="provider-avatar-xs"
                       />
                     )}
-                    <span>@{github?.account?.username}</span>
+                    {githubAccounts.length > 1 ? (
+                      <select
+                        aria-label="Cuenta de GitHub"
+                        className="clone-account-select"
+                        value={activeGithubAccount?.id ?? ""}
+                        onChange={(e) => setSelectedGithubAccountId(e.target.value)}
+                      >
+                        {githubAccounts.map((acc) => (
+                          <option key={acc.id} value={acc.id}>
+                            {acc.label ? `${acc.label} (@${acc.username})` : `@${acc.username}`}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span>
+                        {activeGithubAccount?.label
+                          ? `${activeGithubAccount.label} (@${activeGithubAccount.username})`
+                          : `@${activeGithubAccount?.username}`}
+                      </span>
+                    )}
                     <span className="dim">· {repos.length} repos</span>
                   </div>
 
@@ -316,7 +361,7 @@ export default function CloneRepoModal() {
                     type="button"
                     className="btn-mini"
                     disabled={loadingRepos}
-                    onClick={() => void loadGithubRepos()}
+                    onClick={() => void loadGithubRepos(activeGithubAccount?.id ?? null)}
                   >
                     {loadingRepos ? "Cargando…" : "Actualizar"}
                   </button>
@@ -443,10 +488,34 @@ export default function CloneRepoModal() {
                   }}
                 />
               </div>
+              {allAccounts.length > 0 && (
+                <div className="pr-field">
+                  <label className="pr-label" htmlFor="clone-manual-account">
+                    Cuenta para autenticar y vincular al repositorio
+                  </label>
+                  <select
+                    id="clone-manual-account"
+                    aria-label="Cuenta para clonar"
+                    className="pr-input"
+                    value={manualAccountId}
+                    onChange={(e) => setManualAccountId(e.target.value)}
+                  >
+                    <option value="">Automática / por defecto</option>
+                    {allAccounts.map((acc) => (
+                      <option key={acc.id || acc.username} value={acc.id}>
+                        {acc.label
+                          ? `${acc.label} (${acc.provider === "github" ? `@${acc.username}` : acc.git_email || acc.username})`
+                          : acc.provider === "github"
+                            ? `@${acc.username}`
+                            : `${acc.git_name || acc.username} (${acc.git_email || ""})`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               <p className="dim provider-hint">
-                Si clonás una URL HTTPS de GitHub y tenés tu cuenta conectada, se usará
-                automáticamente para autenticar repositorios privados sin guardar el token en{" "}
-                <code>.git/config</code>.
+                Si elegís una cuenta, se usará su token HTTPS o clave SSH para clonar y quedará
+                vinculada automáticamente al repositorio resultante.
               </p>
             </div>
           )}

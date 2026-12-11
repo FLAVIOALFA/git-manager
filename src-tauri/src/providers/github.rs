@@ -11,6 +11,12 @@ const GITHUB_OAUTH_TOKEN_URL: &str = "https://github.com/login/oauth/access_toke
 const USER_AGENT: &str = "kraken-clone";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct GhCliAccount {
+    pub username: String,
+    pub active: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct DeviceFlowStart {
     pub device_code: String,
     pub user_code: String,
@@ -145,15 +151,35 @@ pub fn parse_github_user(
         })?
         .to_string();
 
+    let display_name = v["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let email = v["email"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let git_name = display_name.clone().or_else(|| Some(username.clone()));
+    let git_email = email.clone();
+
     Ok(ProviderAccount {
+        id: format!("github:{}", username.to_ascii_lowercase()),
         provider: "github".into(),
         username,
-        display_name: v["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
-        email: v["email"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        display_name,
+        email,
         avatar_url: v["avatar_url"].as_str().map(str::to_string),
         profile_url: v["html_url"].as_str().map(str::to_string),
         auth_method: auth_method.to_string(),
         scopes,
+        label: None,
+        color: None,
+        git_name,
+        git_email,
+        ssh_key_path: None,
+        is_default: false,
     })
 }
 
@@ -300,10 +326,49 @@ pub fn parse_device_poll_response(body: &str) -> RawDevicePoll {
     }
 }
 
-pub fn check_gh_cli_status() -> (bool, bool, Option<String>) {
+/// Parses `gh auth status` output into all authenticated GitHub accounts.
+pub fn parse_gh_cli_accounts(output: &str) -> Vec<GhCliAccount> {
+    let mut accounts: Vec<GhCliAccount> = Vec::new();
+    let mut current_idx: Option<usize> = None;
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(idx) = trimmed.find("account ") {
+            let rest = &trimmed[idx + "account ".len()..];
+            if let Some(user) = rest
+                .split_whitespace()
+                .next()
+                .map(|s| s.trim_matches(|c| c == '(' || c == ')').to_string())
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(pos) = accounts.iter().position(|a| a.username.eq_ignore_ascii_case(&user)) {
+                    current_idx = Some(pos);
+                } else {
+                    accounts.push(GhCliAccount {
+                        username: user,
+                        active: false,
+                    });
+                    current_idx = Some(accounts.len() - 1);
+                }
+            }
+        } else if let Some(ci) = current_idx {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.contains("active account: true") {
+                accounts[ci].active = true;
+            }
+        }
+    }
+
+    if !accounts.is_empty() && !accounts.iter().any(|a| a.active) {
+        accounts[0].active = true;
+    }
+    accounts
+}
+
+pub fn check_gh_cli_status_detailed() -> (bool, bool, Option<String>, Vec<GhCliAccount>) {
     let ver = hidden_cmd("gh").arg("--version").output();
     if !matches!(ver, Ok(ref o) if o.status.success()) {
-        return (false, false, None);
+        return (false, false, None, Vec::new());
     }
     let auth = hidden_cmd("gh").args(["auth", "status"]).output();
     match auth {
@@ -313,27 +378,33 @@ pub fn check_gh_cli_status() -> (bool, bool, Option<String>) {
                 String::from_utf8_lossy(&o.stdout),
                 String::from_utf8_lossy(&o.stderr)
             );
-            let user = combined.lines().find_map(|l| {
-                let idx = l.find("account ")?;
-                let rest = &l[idx + "account ".len()..];
-                rest.split_whitespace()
-                    .next()
-                    .map(|s| s.trim_matches(|c| c == '(' || c == ')').to_string())
-            });
-            (true, true, user)
+            let accounts = parse_gh_cli_accounts(&combined);
+            let active_user = accounts
+                .iter()
+                .find(|a| a.active)
+                .or_else(|| accounts.first())
+                .map(|a| a.username.clone());
+            (true, !accounts.is_empty() || active_user.is_some(), active_user, accounts)
         }
-        _ => (true, false, None),
+        _ => (true, false, None, Vec::new()),
     }
 }
 
-/// Reads the active GitHub token from `gh auth token` and validates it against the API.
-pub fn import_gh_cli_token() -> Result<(String, ProviderAccount), AppError> {
-    let out = hidden_cmd("gh")
-        .args(["auth", "token", "--hostname", "github.com"])
-        .output()
-        .map_err(|e| AppError::GitFailed {
-            stderr: format!("GitHub CLI (`gh`) not found or could not be executed: {e}"),
-        })?;
+pub fn check_gh_cli_status() -> (bool, bool, Option<String>) {
+    let (avail, auth, user, _) = check_gh_cli_status_detailed();
+    (avail, auth, user)
+}
+
+/// Reads the active (or specified `--user`) GitHub token from `gh auth token` and validates it.
+pub fn import_gh_cli_token_for(username: Option<&str>) -> Result<(String, ProviderAccount), AppError> {
+    let mut cmd = hidden_cmd("gh");
+    cmd.args(["auth", "token", "--hostname", "github.com"]);
+    if let Some(u) = username.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["--user", u]);
+    }
+    let out = cmd.output().map_err(|e| AppError::GitFailed {
+        stderr: format!("GitHub CLI (`gh`) not found or could not be executed: {e}"),
+    })?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -355,6 +426,11 @@ pub fn import_gh_cli_token() -> Result<(String, ProviderAccount), AppError> {
 
     let account = GitHubProvider.validate_token(&token, "gh_cli")?;
     Ok((token, account))
+}
+
+/// Reads the active GitHub token from `gh auth token` and validates it against the API.
+pub fn import_gh_cli_token() -> Result<(String, ProviderAccount), AppError> {
+    import_gh_cli_token_for(None)
 }
 
 #[cfg(test)]

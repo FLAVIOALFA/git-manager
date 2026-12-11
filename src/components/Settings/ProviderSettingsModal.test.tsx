@@ -3,6 +3,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../api/git", () => ({
   listProviders: vi.fn(),
+  listAccounts: vi.fn(async () => []),
+  listSshKeys: vi.fn(async () => [{ name: "id_work", path: "C:\\Users\\Me\\.ssh\\id_work" }]),
+  createGenericAccount: vi.fn(),
+  updateAccountProfile: vi.fn(),
+  setDefaultAccount: vi.fn(async () => {}),
+  removeAccount: vi.fn(async () => {}),
+  pickFile: vi.fn(async () => null),
   getProviderPreferences: vi.fn(async () => ({
     github_client_id: null,
     default_clone_dir: null,
@@ -47,6 +54,7 @@ const disconnectedSummary = [
 ];
 
 const connectedAccount = {
+  id: "github:octocat",
   provider: "github",
   username: "octocat",
   display_name: "The Octocat",
@@ -55,6 +63,9 @@ const connectedAccount = {
   profile_url: "https://github.com/octocat",
   auth_method: "pat" as const,
   scopes: ["repo", "read:user"],
+  git_name: "The Octocat",
+  git_email: "octocat@github.com",
+  is_default: true,
 };
 
 const connectedSummary = [
@@ -62,6 +73,7 @@ const connectedSummary = [
     ...disconnectedSummary[0],
     connected: true,
     account: connectedAccount,
+    accounts: [connectedAccount],
   },
 ];
 
@@ -152,7 +164,53 @@ describe("ProviderSettingsModal", () => {
     expect(await screen.findByTestId("github-connected-card")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Desconectar" }));
 
-    await waitFor(() => expect(api.disconnectProvider).toHaveBeenCalledWith("github"));
+    await waitFor(() =>
+      expect(api.disconnectProvider).toHaveBeenCalledWith("github", "github:octocat"),
+    );
+  });
+
+  it("creates a generic Git / SSH account profile from the Perfiles Git / SSH tab", async () => {
+    vi.mocked(api.createGenericAccount).mockResolvedValue({
+      id: "generic:trabajo",
+      provider: "generic",
+      username: "dev@empresa.com",
+      display_name: "Flavio Corp",
+      email: "dev@empresa.com",
+      avatar_url: null,
+      profile_url: null,
+      auth_method: "local",
+      scopes: [],
+      label: "Trabajo",
+      color: "#38bdf8",
+      git_name: "Flavio Corp",
+      git_email: "dev@empresa.com",
+      ssh_key_path: "C:\\Users\\Me\\.ssh\\id_work",
+      is_default: false,
+    });
+
+    render(<ProviderSettingsModal />);
+
+    fireEvent.click(screen.getByRole("tab", { name: /Perfiles Git \/ SSH/i }));
+    fireEvent.change(screen.getByLabelText("Etiqueta"), { target: { value: "Trabajo" } });
+    fireEvent.change(screen.getByLabelText("Git user.name"), { target: { value: "Flavio Corp" } });
+    fireEvent.change(screen.getByLabelText("Git user.email"), {
+      target: { value: "dev@empresa.com" },
+    });
+    fireEvent.change(screen.getByLabelText("Clave privada SSH (opcional)"), {
+      target: { value: "C:\\Users\\Me\\.ssh\\id_work" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Crear perfil" }));
+
+    await waitFor(() =>
+      expect(api.createGenericAccount).toHaveBeenCalledWith({
+        label: "Trabajo",
+        color: "#38bdf8",
+        git_name: "Flavio Corp",
+        git_email: "dev@empresa.com",
+        ssh_key_path: "C:\\Users\\Me\\.ssh\\id_work",
+        is_default: false,
+      }),
+    );
   });
 
   it("configures auto-fetch interval from the General tab", async () => {

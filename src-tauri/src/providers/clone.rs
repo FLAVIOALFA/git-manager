@@ -6,11 +6,14 @@ use std::process::Stdio;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
+use crate::git::runner::build_ssh_command;
 use crate::providers::http::hidden_cmd;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct CloneRepoRequest {
     pub provider: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
     pub url: String,
     pub destination_parent: String,
     pub folder_name: String,
@@ -111,6 +114,7 @@ pub fn github_https_auth_config(url: &str, token: Option<&str>) -> Option<String
 pub fn clone_repository<F>(
     req: &CloneRepoRequest,
     github_token: Option<&str>,
+    ssh_key_path: Option<&str>,
     mut on_progress: F,
 ) -> Result<CloneRepoResult, AppError>
 where
@@ -129,7 +133,10 @@ where
     cmd.env("GIT_TERMINAL_PROMPT", "0");
 
     if let Some(auth_cfg) = github_https_auth_config(url, github_token) {
-        cmd.args(["-c", &auth_cfg]);
+        cmd.args(["-c", "credential.helper=", "-c", &auth_cfg]);
+    }
+    if let Some(ssh_cmd) = ssh_key_path.and_then(build_ssh_command) {
+        cmd.env("GIT_SSH_COMMAND", ssh_cmd);
     }
 
     cmd.args(["clone", "--progress", url])

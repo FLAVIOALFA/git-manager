@@ -224,14 +224,58 @@ export interface CreatePrResult {
 }
 
 export interface ProviderAccount {
+  id: string;
   provider: string;
   username: string;
   display_name: string | null;
   email: string | null;
   avatar_url: string | null;
   profile_url: string | null;
-  auth_method: "oauth_device" | "pat" | "gh_cli" | string;
+  auth_method: "oauth_device" | "pat" | "gh_cli" | "local" | string;
   scopes: string[];
+  label?: string | null;
+  color?: string | null;
+  git_name?: string | null;
+  git_email?: string | null;
+  ssh_key_path?: string | null;
+  is_default?: boolean;
+}
+
+export interface AccountProfileUpdate {
+  label?: string | null;
+  color?: string | null;
+  git_name?: string | null;
+  git_email?: string | null;
+  ssh_key_path?: string | null;
+  is_default?: boolean | null;
+}
+
+export interface CreateGenericAccountRequest {
+  label: string;
+  color?: string | null;
+  git_name: string;
+  git_email: string;
+  ssh_key_path?: string | null;
+  is_default?: boolean | null;
+}
+
+export type RepoAccountSource = "explicit" | "auto_remote" | "auto_email" | "default" | "none";
+
+export interface ResolvedRepoAccount {
+  account: ProviderAccount | null;
+  source: RepoAccountSource;
+  local_git_name: string | null;
+  local_git_email: string | null;
+}
+
+export interface SshKeyCandidate {
+  name: string;
+  path: string;
+}
+
+export interface GhCliAccount {
+  username: string;
+  active: boolean;
 }
 
 export interface ProviderSummary {
@@ -240,9 +284,11 @@ export interface ProviderSummary {
   supported: boolean;
   connected: boolean;
   account: ProviderAccount | null;
+  accounts?: ProviderAccount[];
   gh_cli_available: boolean;
   gh_cli_authenticated: boolean;
   gh_cli_user: string | null;
+  gh_cli_accounts?: GhCliAccount[];
   has_oauth_client_id: boolean;
   oauth_client_id_source: string | null;
 }
@@ -291,6 +337,7 @@ export interface DeviceFlowPollResult {
 
 export interface CloneRepoRequest {
   provider: string | null;
+  account_id?: string | null;
   url: string;
   destination_parent: string;
   folder_name: string;

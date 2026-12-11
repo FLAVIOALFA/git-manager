@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  AccountProfileUpdate,
   AppError,
   CloneRepoRequest,
   CloneRepoResult,
@@ -8,6 +9,7 @@ import type {
   CommitMessageParts,
   ConflictFileDetail,
   ConflictState,
+  CreateGenericAccountRequest,
   CreatePrRequest,
   CreatePrResult,
   DeviceFlowPollResult,
@@ -24,6 +26,8 @@ import type {
   RefInfo,
   RemoteRepository,
   RepoInfo,
+  ResolvedRepoAccount,
+  SshKeyCandidate,
   StashEntry,
   UndoState,
   WorkingStatus,
@@ -147,8 +151,24 @@ export const createPullRequest = (request: CreatePrRequest) =>
 export const saveProviderToken = (provider: string, token: string | null) =>
   call<void>("save_provider_token", { provider, token });
 
-// Provider Connections & Remote Repositories
+// Provider Connections, Multi-Account & Remote Repositories
 export const listProviders = () => call<ProviderSummary[]>("list_providers");
+export const listAccounts = () => call<ProviderAccount[]>("list_accounts");
+export const createGenericAccount = (request: CreateGenericAccountRequest) =>
+  call<ProviderAccount>("create_generic_account", { request });
+export const updateAccountProfile = (accountId: string, patch: AccountProfileUpdate) =>
+  call<ProviderAccount>("update_account_profile", { accountId, patch });
+export const setDefaultAccount = (accountId: string) =>
+  call<void>("set_default_account", { accountId });
+export const removeAccount = (accountId: string) =>
+  call<void>("remove_account", { accountId });
+export const listSshKeys = () => call<SshKeyCandidate[]>("list_ssh_keys");
+export const getRepoAccount = () => call<ResolvedRepoAccount>("get_repo_account");
+export const setRepoAccount = (accountId: string | null, syncGitConfig = false) =>
+  call<ResolvedRepoAccount>("set_repo_account", { accountId, syncGitConfig });
+export const syncRepoAccountToGitConfig = () =>
+  call<ResolvedRepoAccount>("sync_repo_account_to_git_config");
+
 export const getProviderPreferences = () =>
   call<ProviderPreferences>("get_provider_preferences");
 export const setGithubClientId = (clientId: string | null) =>
@@ -159,8 +179,8 @@ export const setClonePreferences = (
 ) => call<void>("set_clone_preferences", { defaultCloneDir, preferredProtocol });
 export const connectProviderPat = (provider: string, token: string) =>
   call<ProviderAccount>("connect_provider_pat", { provider, token });
-export const connectGithubGhCli = () =>
-  call<ProviderAccount>("connect_github_gh_cli");
+export const connectGithubGhCli = (username?: string | null) =>
+  call<ProviderAccount>("connect_github_gh_cli", { username: username ?? null });
 export const startGithubDeviceFlow = (clientId?: string | null) =>
   call<DeviceFlowStart>("start_github_device_flow", { clientId: clientId ?? null });
 export const pollGithubDeviceFlow = (deviceCode: string, clientId?: string | null) =>
@@ -168,10 +188,10 @@ export const pollGithubDeviceFlow = (deviceCode: string, clientId?: string | nul
     deviceCode,
     clientId: clientId ?? null,
   });
-export const disconnectProvider = (provider: string) =>
-  call<void>("disconnect_provider", { provider });
-export const listProviderRepos = (provider: string) =>
-  call<RemoteRepository[]>("list_provider_repos", { provider });
+export const disconnectProvider = (provider: string, accountId?: string | null) =>
+  call<void>("disconnect_provider", { provider, accountId: accountId ?? null });
+export const listProviderRepos = (provider: string, accountId?: string | null) =>
+  call<RemoteRepository[]>("list_provider_repos", { provider, accountId: accountId ?? null });
 export const cloneRepository = (request: CloneRepoRequest) =>
   call<CloneRepoResult>("clone_repository", { request });
 export const openExternalUrl = (url: string) =>
@@ -184,5 +204,10 @@ export const redoAction = () => call<string>("redo_action");
 
 export async function pickFolder(): Promise<string | null> {
   const r = await open({ directory: true, multiple: false });
+  return typeof r === "string" ? r : null;
+}
+
+export async function pickFile(): Promise<string | null> {
+  const r = await open({ directory: false, multiple: false });
   return typeof r === "string" ? r : null;
 }
