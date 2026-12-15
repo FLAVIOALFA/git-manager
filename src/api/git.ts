@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   AccountProfileUpdate,
+  AiConfigUpdate,
+  AiConfigView,
   AppError,
   CloneRepoRequest,
   CloneRepoResult,
@@ -201,6 +203,17 @@ export const openExternalUrl = (url: string) =>
 export const getUndoState = () => call<UndoState>("get_undo_state");
 export const undoAction = () => call<string>("undo_action");
 export const redoAction = () => call<string>("redo_action");
+
+// AI Commit Message Generation
+export const getAiConfig = () => call<AiConfigView>("get_ai_config");
+export const saveAiConfig = (update: AiConfigUpdate) =>
+  call<AiConfigView>("save_ai_config", { update });
+export const clearAiApiKey = (provider: string) =>
+  call<AiConfigView>("clear_ai_api_key", { provider });
+export const testAiConfig = (update?: AiConfigUpdate | null) =>
+  call<string>("test_ai_config", { update: update ?? null });
+export const generateAiCommitMessage = (amend: boolean) =>
+  call<CommitMessageParts>("generate_ai_commit_message", { amend });
 
 export async function pickFolder(): Promise<string | null> {
   const r = await open({ directory: true, multiple: false });

@@ -355,6 +355,39 @@ export interface UndoState {
   redo_label: string | null;
 }
 
+export type AiProviderKind =
+  | "openai"
+  | "gemini"
+  | "anthropic"
+  | "ollama"
+  | "openai_compatible";
+
+export type AiCommitStyle = "conventional" | "simple" | "free";
+export type AiCommitLanguage = "auto" | "es" | "en";
+
+export interface AiConfigView {
+  provider: AiProviderKind | string;
+  model: string;
+  base_url: string | null;
+  style: AiCommitStyle | string;
+  language: AiCommitLanguage | string;
+  custom_instructions: string | null;
+  has_api_key: boolean;
+  api_key_source: "keyring" | "env" | null;
+  configured: boolean;
+  provider_keys: Record<string, "keyring" | "env" | string>;
+}
+
+export interface AiConfigUpdate {
+  provider: string;
+  model: string;
+  base_url?: string | null;
+  style: string;
+  language: string;
+  custom_instructions?: string | null;
+  api_key?: string | null;
+}
+
 /** Payload serialized by the Rust `AppError` (`#[serde(tag="code", content="detail")]`). */
 export type AppErrorPayload =
   | { code: "NotARepo" }

@@ -28,6 +28,22 @@ vi.mock("../../api/git", () => ({
     redo_label: null,
   })),
   getHead: vi.fn(async () => ({ branch: "main", sha: "1" })),
+  getAiConfig: vi.fn(async () => ({
+    provider: "openai",
+    model: "gpt-4o-mini",
+    base_url: null,
+    style: "conventional",
+    language: "auto",
+    custom_instructions: null,
+    has_api_key: true,
+    api_key_source: "keyring",
+    configured: true,
+    provider_keys: { openai: "keyring" },
+  })),
+  generateAiCommitMessage: vi.fn(async () => ({
+    summary: "feat: add AI commit generation",
+    description: "- Analyze staged changes\n- Fill summary and description",
+  })),
   describeError: vi.fn(String),
 }));
 
@@ -310,5 +326,54 @@ describe("WipPanel folder grouping", () => {
     expect(screen.queryByRole("button", { name: "Discard All" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Discard Folder" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^Discard / })).not.toBeInTheDocument();
+  });
+
+  it("generates summary and description with AI and allows undoing overwritten draft", async () => {
+    render(<WipPanel />);
+
+    const summaryInput = screen.getByLabelText("Commit summary") as HTMLInputElement;
+    const descInput = screen.getByLabelText("Commit description") as HTMLTextAreaElement;
+
+    await userEvent.type(summaryInput, "draft title");
+    await userEvent.type(descInput, "draft body");
+
+    await userEvent.click(screen.getByTestId("btn-ai-generate"));
+
+    await waitFor(() =>
+      expect(api.generateAiCommitMessage).toHaveBeenCalledWith(false),
+    );
+    expect(summaryInput.value).toBe("feat: add AI commit generation");
+    expect(descInput.value).toBe("- Analyze staged changes\n- Fill summary and description");
+    expect(screen.getByTestId("ai-undo-bar")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Deshacer" }));
+    expect(summaryInput.value).toBe("draft title");
+    expect(descInput.value).toBe("draft body");
+    expect(screen.queryByTestId("ai-undo-bar")).not.toBeInTheDocument();
+  });
+
+  it("opens Settings on the IA tab when AI provider is not configured", async () => {
+    vi.mocked(api.getAiConfig).mockResolvedValueOnce({
+      provider: "openai",
+      model: "gpt-4o-mini",
+      base_url: null,
+      style: "conventional",
+      language: "auto",
+      custom_instructions: null,
+      has_api_key: false,
+      api_key_source: null,
+      configured: false,
+      provider_keys: {},
+    });
+    useRepoStore.setState({ aiConfig: null, settingsOpen: false, settingsTab: "github" });
+
+    render(<WipPanel />);
+    await userEvent.click(screen.getByTestId("btn-ai-generate"));
+
+    await waitFor(() => {
+      expect(useRepoStore.getState().settingsOpen).toBe(true);
+      expect(useRepoStore.getState().settingsTab).toBe("ai");
+    });
+    expect(api.generateAiCommitMessage).not.toHaveBeenCalled();
   });
 });

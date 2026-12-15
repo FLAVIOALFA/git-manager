@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod commands;
 pub mod error;
 pub mod git;
@@ -97,7 +98,12 @@ pub fn run() {
             commands::open_external_url,
             commands::get_undo_state,
             commands::undo_action,
-            commands::redo_action
+            commands::redo_action,
+            commands::get_ai_config,
+            commands::save_ai_config,
+            commands::clear_ai_api_key,
+            commands::test_ai_config,
+            commands::generate_ai_commit_message
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

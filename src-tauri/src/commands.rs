@@ -5,6 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::Serialize;
 use tauri::{Emitter, Manager, State};
 
+use crate::ai::{
+    AiConfig, AiConfigManager, AiConfigUpdate, AiConfigView, collect_commit_diff_context,
+    generate_commit_message as do_generate_commit_message,
+    test_ai_connection as do_test_ai_connection,
+};
 use crate::error::AppError;
 use crate::git::conflicts::{
     ConflictFileDetail, ConflictState, abort_active_merge, complete_active_merge,
@@ -81,6 +86,8 @@ pub struct AppState {
     pub tokens: Mutex<ProviderTokens>,
     /// Extensible provider accounts + OS keyring token manager.
     pub providers: Mutex<ProviderManager>,
+    /// AI commit message generator config + OS keyring secret manager.
+    pub ai: Mutex<AiConfigManager>,
     pub undo_stack: Mutex<Vec<UndoEntry>>,
     pub redo_stack: Mutex<Vec<UndoEntry>>,
 }
@@ -1421,6 +1428,85 @@ pub async fn redo_action(state: State<'_, AppState>) -> Result<String, AppError>
     Ok(label)
 }
 
+#[tauri::command]
+pub fn get_ai_config(state: State<'_, AppState>) -> Result<AiConfigView, AppError> {
+    let mgr = state.ai.lock().map_err(lock_err)?;
+    Ok(mgr.view())
+}
+
+#[tauri::command]
+pub fn save_ai_config(
+    state: State<'_, AppState>,
+    update: AiConfigUpdate,
+) -> Result<AiConfigView, AppError> {
+    let mut mgr = state.ai.lock().map_err(lock_err)?;
+    mgr.update(update)
+}
+
+#[tauri::command]
+pub fn clear_ai_api_key(
+    state: State<'_, AppState>,
+    provider: String,
+) -> Result<AiConfigView, AppError> {
+    let mgr = state.ai.lock().map_err(lock_err)?;
+    mgr.clear_api_key(&provider)
+}
+
+#[tauri::command]
+pub async fn test_ai_config(
+    state: State<'_, AppState>,
+    update: Option<AiConfigUpdate>,
+) -> Result<String, AppError> {
+    let (config, api_key) = {
+        let mgr = state.ai.lock().map_err(lock_err)?;
+        if let Some(u) = update {
+            let provider = u.provider.trim().to_ascii_lowercase();
+            let resolved_key = u
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| mgr.resolve_api_key(&provider).map(|(k, _)| k));
+            let cfg = AiConfig {
+                provider,
+                model: u.model.trim().to_string(),
+                base_url: u.base_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                style: u.style,
+                language: u.language,
+                custom_instructions: u.custom_instructions,
+            };
+            (cfg, resolved_key)
+        } else {
+            let cfg = mgr.config();
+            let key = mgr.resolve_api_key(&cfg.provider).map(|(k, _)| k);
+            (cfg, key)
+        }
+    };
+
+    blocking(move || do_test_ai_connection(&config, api_key.as_deref())).await
+}
+
+#[tauri::command]
+pub async fn generate_ai_commit_message(
+    state: State<'_, AppState>,
+    amend: bool,
+) -> Result<CommitMessageParts, AppError> {
+    let repo = current_path(&state)?;
+    let (config, api_key) = {
+        let mgr = state.ai.lock().map_err(lock_err)?;
+        let cfg = mgr.config();
+        let key = mgr.resolve_api_key(&cfg.provider).map(|(k, _)| k);
+        (cfg, key)
+    };
+
+    blocking(move || {
+        let ctx = collect_commit_diff_context(&repo, amend)?;
+        do_generate_commit_message(&config, api_key.as_deref(), &ctx)
+    })
+    .await
+}
+
 /// Builds the managed state, loading recents from the app data dir.
 pub fn build_state(app: &tauri::App) -> AppState {
     let dir = app.path().app_data_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -1432,6 +1518,7 @@ pub fn build_state(app: &tauri::App) -> AppState {
         conflict_files: Mutex::new(Vec::new()),
         tokens: Mutex::new(ProviderTokens::load(&dir)),
         providers: Mutex::new(ProviderManager::load(&dir)),
+        ai: Mutex::new(AiConfigManager::load(&dir)),
         undo_stack: Mutex::new(Vec::new()),
         redo_stack: Mutex::new(Vec::new()),
     }

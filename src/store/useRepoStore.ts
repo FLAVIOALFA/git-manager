@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import * as api from "../api/git";
 import type {
+  AiConfigView,
   ConflictState,
   GraphPage,
   GraphRowDto,
@@ -173,6 +174,8 @@ function loadAutoFetchIntervalSec(): number {
   }
 }
 
+export type SettingsTab = "github" | "generic" | "gitlab" | "bitbucket" | "ai" | "general";
+
 export interface RepoTab {
   path: string;
   name: string;
@@ -259,6 +262,8 @@ interface RepoState {
   favoriteBranches: string[];
   favoriteRepos: string[];
   settingsOpen: boolean;
+  settingsTab: SettingsTab;
+  aiConfig: AiConfigView | null;
   cloneModalOpen: boolean;
   providers: ProviderSummary[];
   accounts: ProviderAccount[];
@@ -295,7 +300,8 @@ interface RepoState {
   togglePinnedHighlight(target: HighlightTarget): void;
   toggleFavoriteBranch(kind: RefKind, name: string): void;
   toggleFavoriteRepo(path: string): void;
-  setSettingsOpen(open: boolean): void;
+  setSettingsOpen(open: boolean, tab?: SettingsTab): void;
+  refreshAiConfig(): Promise<AiConfigView | null>;
   setCloneModalOpen(open: boolean): void;
   refreshProviders(): Promise<void>;
   refreshRepoAccount(): Promise<void>;
@@ -377,6 +383,8 @@ export const useRepoStore = create<RepoState>((set, get) => ({
   tabs: [],
   favoriteRepos: loadFavoriteRepos(),
   settingsOpen: false,
+  settingsTab: "github",
+  aiConfig: null,
   cloneModalOpen: false,
   providers: [],
   accounts: [],
@@ -497,8 +505,23 @@ export const useRepoStore = create<RepoState>((set, get) => ({
     });
   },
 
-  setSettingsOpen(open) {
-    set({ settingsOpen: open });
+  setSettingsOpen(open, tab) {
+    set((s) => ({
+      settingsOpen: open,
+      settingsTab: tab ?? s.settingsTab,
+    }));
+  },
+
+  async refreshAiConfig() {
+    const fn = safeApiFn("getAiConfig");
+    if (!fn) return null;
+    try {
+      const cfg = await fn();
+      set({ aiConfig: cfg });
+      return cfg;
+    } catch {
+      return null;
+    }
   },
 
   setCloneModalOpen(open) {

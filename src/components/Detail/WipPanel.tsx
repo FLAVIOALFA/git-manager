@@ -222,12 +222,20 @@ export default function WipPanel({ width }: WipPanelProps) {
   const refreshWorking = useRepoStore((s) => s.refreshWorking);
   const refreshRepo = useRepoStore((s) => s.refreshRepo);
   const showToast = useRepoStore((s) => s.showToast);
+  const aiConfig = useRepoStore((s) => s.aiConfig);
+  const refreshAiConfig = useRepoStore((s) => s.refreshAiConfig);
+  const setSettingsOpen = useRepoStore((s) => s.setSettingsOpen);
 
   const [viewMode, setViewMode] = useState<"path" | "tree">(() => loadFileViewMode());
   const [summary, setSummary] = useState("");
   const [description, setDescription] = useState("");
   const [amend, setAmend] = useState(false);
   const [committing, setCommitting] = useState(false);
+  const [generatingAi, setGeneratingAi] = useState(false);
+  const [previousDraft, setPreviousDraft] = useState<{
+    summary: string;
+    description: string;
+  } | null>(null);
   const [unstagedCollapsed, setUnstagedCollapsed] = useState(false);
   const [stagedCollapsed, setStagedCollapsed] = useState(false);
   const [unstagedCollapsedFolders, setUnstagedCollapsedFolders] = useState<Set<string>>(() => new Set());
@@ -260,6 +268,12 @@ export default function WipPanel({ width }: WipPanelProps) {
   const conflicted = working?.conflicted ?? [];
   const totalChanges = unstaged.length + staged.length + conflicted.length;
   const branchName = repo?.head.branch ?? "HEAD";
+
+  useEffect(() => {
+    if (aiConfig === null) {
+      void refreshAiConfig();
+    }
+  }, [aiConfig, refreshAiConfig]);
 
   useEffect(() => {
     if (!amend) return;
@@ -440,6 +454,46 @@ export default function WipPanel({ width }: WipPanelProps) {
     }
   };
 
+  const handleGenerateAi = async () => {
+    if (generatingAi || committing) return;
+    let cfg = aiConfig;
+    if (!cfg) {
+      cfg = await refreshAiConfig();
+    }
+    if (cfg && !cfg.configured) {
+      setSettingsOpen(true, "ai");
+      showToast("Configurá un proveedor de IA para generar el mensaje de commit", "info");
+      return;
+    }
+
+    const hadExisting = Boolean(summary.trim() || description.trim());
+    const prev = hadExisting ? { summary, description } : null;
+
+    setGeneratingAi(true);
+    try {
+      const parts = await api.generateAiCommitMessage(amend);
+      setSummary(parts.summary);
+      setDescription(parts.description);
+      setPreviousDraft(prev);
+      showToast("Mensaje de commit generado con IA", "ok");
+    } catch (e) {
+      const msg = api.describeError(e);
+      if (/Falta la API key|Configurá/i.test(msg)) {
+        setSettingsOpen(true, "ai");
+      }
+      showToast(msg, "error");
+    } finally {
+      setGeneratingAi(false);
+    }
+  };
+
+  const handleUndoAiDraft = () => {
+    if (!previousDraft) return;
+    setSummary(previousDraft.summary);
+    setDescription(previousDraft.description);
+    setPreviousDraft(null);
+  };
+
   const handleCommit = async () => {
     if (!summary.trim()) {
       showToast("Enter a commit summary first", "error");
@@ -453,6 +507,7 @@ export default function WipPanel({ width }: WipPanelProps) {
       await api.commitChanges(summary, description, amend);
       setSummary("");
       setDescription("");
+      setPreviousDraft(null);
       setAmend(false);
       openDiff(null);
       await refreshRepo({ keepSelection: false });
@@ -786,21 +841,69 @@ export default function WipPanel({ width }: WipPanelProps) {
 
       <div className="commit-box">
         <div className="commit-box-header">
-          <span className="commit-box-title">Commit</span>
+          <div className="commit-box-title-group">
+            <span className="commit-box-title">Commit</span>
+            <button
+              type="button"
+              className={`btn-ai-generate${generatingAi ? " is-loading" : ""}`}
+              data-testid="btn-ai-generate"
+              disabled={
+                generatingAi ||
+                committing ||
+                (!amend && staged.length === 0 && unstaged.length === 0)
+              }
+              onClick={() => void handleGenerateAi()}
+              title={
+                aiConfig?.configured
+                  ? `Generar título y descripción con IA (${aiConfig.provider}: ${aiConfig.model})`
+                  : "Configurar IA para generar título y descripción"
+              }
+              aria-label="Generar mensaje de commit con IA"
+            >
+              <span className="ai-sparkle" aria-hidden="true">
+                ✨
+              </span>
+              <span>{generatingAi ? "Generando…" : "IA"}</span>
+            </button>
+          </div>
           <label className="amend-toggle">
             <input
               type="checkbox"
               checked={amend}
+              disabled={generatingAi}
               onChange={(e) => setAmend(e.target.checked)}
             />
             Amend previous commit
           </label>
         </div>
+        {previousDraft && (
+          <div className="ai-undo-bar" data-testid="ai-undo-bar">
+            <span>Mensaje generado con IA</span>
+            <div className="ai-undo-actions">
+              <button
+                type="button"
+                className="ai-undo-btn"
+                onClick={handleUndoAiDraft}
+              >
+                Deshacer
+              </button>
+              <button
+                type="button"
+                className="ai-undo-dismiss"
+                aria-label="Descartar aviso"
+                onClick={() => setPreviousDraft(null)}
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        )}
         <div className="commit-summary-wrap">
           <input
             className="gk-input commit-summary-input"
             placeholder="Commit summary"
             aria-label="Commit summary"
+            disabled={generatingAi}
             value={summary}
             onChange={(e) => setSummary(e.target.value)}
             onKeyDown={(e) => {
@@ -816,12 +919,17 @@ export default function WipPanel({ width }: WipPanelProps) {
           placeholder="Description"
           aria-label="Commit description"
           rows={3}
+          disabled={generatingAi}
           value={description}
           onChange={(e) => setDescription(e.target.value)}
         />
         <button
           className="btn-commit-cta"
-          disabled={committing || (!amend && staged.length === 0 && unstaged.length === 0)}
+          disabled={
+            committing ||
+            generatingAi ||
+            (!amend && staged.length === 0 && unstaged.length === 0)
+          }
           onClick={() => void handleCommit()}
         >
           {committing

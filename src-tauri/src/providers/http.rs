@@ -28,6 +28,18 @@ pub fn request_json(
     headers: &[(&str, String)],
     body: Option<&str>,
 ) -> Result<HttpResponse, AppError> {
+    request_json_with_timeout(method, url, headers, body, 30)
+}
+
+/// Executes an HTTP request using the system `curl` binary with a custom max timeout in seconds.
+pub fn request_json_with_timeout(
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Option<&str>,
+    max_time_secs: u32,
+) -> Result<HttpResponse, AppError> {
+    let max_time = max_time_secs.to_string();
     let mut cmd = hidden_cmd("curl");
     cmd.args([
         "-sS",
@@ -35,7 +47,7 @@ pub fn request_json(
         "--connect-timeout",
         "15",
         "--max-time",
-        "30",
+        &max_time,
         "-X",
         method,
         url,

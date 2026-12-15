@@ -31,6 +31,43 @@ vi.mock("../../api/git", () => ({
   disconnectProvider: vi.fn(async () => {}),
   openExternalUrl: vi.fn(async () => {}),
   saveProviderToken: vi.fn(async () => {}),
+  getAiConfig: vi.fn(async () => ({
+    provider: "openai",
+    model: "gpt-4o-mini",
+    base_url: null,
+    style: "conventional",
+    language: "auto",
+    custom_instructions: null,
+    has_api_key: false,
+    api_key_source: null,
+    configured: false,
+    provider_keys: {},
+  })),
+  saveAiConfig: vi.fn(async (update) => ({
+    provider: update.provider,
+    model: update.model,
+    base_url: update.base_url ?? null,
+    style: update.style,
+    language: update.language,
+    custom_instructions: update.custom_instructions ?? null,
+    has_api_key: Boolean(update.api_key),
+    api_key_source: update.api_key ? "keyring" : null,
+    configured: true,
+    provider_keys: update.api_key ? { [update.provider]: "keyring" } : {},
+  })),
+  clearAiApiKey: vi.fn(async () => ({
+    provider: "openai",
+    model: "gpt-4o-mini",
+    base_url: null,
+    style: "conventional",
+    language: "auto",
+    custom_instructions: null,
+    has_api_key: false,
+    api_key_source: null,
+    configured: false,
+    provider_keys: {},
+  })),
+  testAiConfig: vi.fn(async () => "Conexión exitosa con gemini (gemini-2.5-flash)"),
   describeError: vi.fn((e: unknown) => (e instanceof Error ? e.message : String(e))),
 }));
 
@@ -225,5 +262,33 @@ describe("ProviderSettingsModal", () => {
 
     fireEvent.change(select, { target: { value: "300" } });
     expect(useRepoStore.getState().autoFetchIntervalSec).toBe(300);
+  });
+
+  it("saves and tests AI provider configuration from the IA tab", async () => {
+    render(<ProviderSettingsModal />);
+
+    fireEvent.click(screen.getByRole("tab", { name: /IA/i }));
+    expect(screen.getByTestId("ai-settings-form")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Proveedor"), { target: { value: "gemini" } });
+    fireEvent.change(screen.getByLabelText(/API Key/i), { target: { value: "AIza-test-key" } });
+    fireEvent.change(screen.getByLabelText("Idioma"), { target: { value: "es" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "Probar conexión" }));
+    await waitFor(() => expect(api.testAiConfig).toHaveBeenCalled());
+    expect(screen.getByRole("status")).toHaveTextContent("Conexión exitosa con gemini");
+
+    fireEvent.click(screen.getByRole("button", { name: "Guardar configuración" }));
+    await waitFor(() =>
+      expect(api.saveAiConfig).toHaveBeenCalledWith({
+        provider: "gemini",
+        model: "gemini-2.5-flash",
+        base_url: null,
+        style: "conventional",
+        language: "es",
+        custom_instructions: null,
+        api_key: "AIza-test-key",
+      }),
+    );
   });
 });
