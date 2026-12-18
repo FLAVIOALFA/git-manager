@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -25,6 +26,16 @@ pub struct ConflictState {
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct ConflictCommitInfo {
+    pub sha: String,
+    pub short_sha: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub date: String,
+    pub subject: String,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ConflictSegment {
     Common {
@@ -37,6 +48,8 @@ pub enum ConflictSegment {
         theirs: Vec<String>,
         ours_label: String,
         theirs_label: String,
+        ours_commit: Option<ConflictCommitInfo>,
+        theirs_commit: Option<ConflictCommitInfo>,
     },
 }
 
@@ -149,6 +162,8 @@ pub fn parse_conflict_markers(text: &str) -> (Vec<ConflictSegment>, usize) {
                         theirs,
                         ours_label,
                         theirs_label: rest.trim().to_string(),
+                        ours_commit: None,
+                        theirs_commit: None,
                     });
                     conflict_id += 1;
                     state = State::Normal;
@@ -190,6 +205,194 @@ fn read_index_stage(work_dir: &Path, stage: u8, path: &str) -> String {
     run_git(work_dir, &["show", &spec]).unwrap_or_default()
 }
 
+fn format_unix_iso_utc(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (days since 1970-01-01)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Parses `git blame --porcelain` output and returns the most recently authored commit.
+fn parse_blame_porcelain(output: &str) -> Option<ConflictCommitInfo> {
+    struct Entry {
+        sha: String,
+        author_name: String,
+        author_email: String,
+        author_time: i64,
+        subject: String,
+    }
+
+    let mut entries: HashMap<String, Entry> = HashMap::new();
+    let mut current_sha: Option<String> = None;
+
+    for raw in output.lines() {
+        if raw.starts_with('\t') {
+            continue;
+        }
+        let mut parts = raw.split_whitespace();
+        if let Some(first) = parts.next() {
+            if first.len() == 40 && first.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let sha = first.to_string();
+                entries.entry(sha.clone()).or_insert_with(|| Entry {
+                    sha: sha.clone(),
+                    author_name: String::new(),
+                    author_email: String::new(),
+                    author_time: 0,
+                    subject: String::new(),
+                });
+                current_sha = Some(sha);
+                continue;
+            }
+        }
+        if let Some(ref sha) = current_sha {
+            if let Some(entry) = entries.get_mut(sha) {
+                if let Some(v) = raw.strip_prefix("author ") {
+                    entry.author_name = v.trim().to_string();
+                } else if let Some(v) = raw.strip_prefix("author-mail ") {
+                    entry.author_email = v
+                        .trim()
+                        .trim_start_matches('<')
+                        .trim_end_matches('>')
+                        .to_string();
+                } else if let Some(v) = raw.strip_prefix("author-time ") {
+                    if let Ok(ts) = v.trim().parse::<i64>() {
+                        entry.author_time = ts;
+                    }
+                } else if let Some(v) = raw.strip_prefix("summary ") {
+                    entry.subject = v.trim().to_string();
+                }
+            }
+        }
+    }
+
+    let best = entries
+        .into_values()
+        .filter(|e| !e.sha.chars().all(|c| c == '0'))
+        .max_by_key(|e| e.author_time)?;
+
+    let short_sha = best.sha.chars().take(7).collect();
+    Some(ConflictCommitInfo {
+        sha: best.sha,
+        short_sha,
+        author_name: best.author_name,
+        author_email: best.author_email,
+        date: if best.author_time > 0 {
+            format_unix_iso_utc(best.author_time)
+        } else {
+            String::new()
+        },
+        subject: best.subject,
+    })
+}
+
+fn resolve_theirs_rev(work_dir: &Path) -> Option<&'static str> {
+    for candidate in ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] {
+        if run_git(work_dir, &["rev-parse", "--verify", "--quiet", candidate]).is_ok() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn file_last_commit(work_dir: &Path, rev: &str, path: &str) -> Option<ConflictCommitInfo> {
+    let out = run_git(
+        work_dir,
+        &["log", "-n", "1", "--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%s", rev, "--", path],
+    )
+    .ok()?;
+    let line = out.lines().next()?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = line.split('\x1f').collect();
+    if parts.len() < 6 {
+        return None;
+    }
+    Some(ConflictCommitInfo {
+        sha: parts[0].to_string(),
+        short_sha: parts[1].to_string(),
+        author_name: parts[2].to_string(),
+        author_email: parts[3].to_string(),
+        date: parts[4].to_string(),
+        subject: parts[5].to_string(),
+    })
+}
+
+fn blame_hunk_commit(
+    work_dir: &Path,
+    rev: &str,
+    path: &str,
+    start_line: usize,
+    line_count: usize,
+) -> Option<ConflictCommitInfo> {
+    if line_count == 0 {
+        return None;
+    }
+    let end_line = start_line + line_count - 1;
+    let range = format!("{start_line},{end_line}");
+    let out = run_git(
+        work_dir,
+        &["blame", "--porcelain", "-L", &range, rev, "--", path],
+    )
+    .ok()?;
+    parse_blame_porcelain(&out)
+}
+
+fn attach_hunk_attribution(work_dir: &Path, path: &str, segments: &mut [ConflictSegment]) {
+    let ours_rev = if run_git(work_dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok() {
+        Some("HEAD")
+    } else {
+        None
+    };
+    let theirs_rev = resolve_theirs_rev(work_dir);
+
+    let ours_fallback = ours_rev.and_then(|r| file_last_commit(work_dir, r, path));
+    let theirs_fallback = theirs_rev.and_then(|r| file_last_commit(work_dir, r, path));
+
+    let mut ours_line: usize = 1;
+    let mut theirs_line: usize = 1;
+
+    for seg in segments.iter_mut() {
+        match seg {
+            ConflictSegment::Common { lines } => {
+                ours_line += lines.len();
+                theirs_line += lines.len();
+            }
+            ConflictSegment::Conflict {
+                ours,
+                theirs,
+                ours_commit,
+                theirs_commit,
+                ..
+            } => {
+                *ours_commit = ours_rev
+                    .and_then(|r| blame_hunk_commit(work_dir, r, path, ours_line, ours.len()))
+                    .or_else(|| ours_fallback.clone());
+                *theirs_commit = theirs_rev
+                    .and_then(|r| blame_hunk_commit(work_dir, r, path, theirs_line, theirs.len()))
+                    .or_else(|| theirs_fallback.clone());
+                ours_line += ours.len();
+                theirs_line += theirs.len();
+            }
+        }
+    }
+}
+
 pub fn get_conflict_file_detail(
     work_dir: &Path,
     path: &str,
@@ -214,7 +417,8 @@ pub fn get_conflict_file_detail(
     let base_text = read_index_stage(work_dir, 1, path);
     let ours_text = read_index_stage(work_dir, 2, path);
     let theirs_text = read_index_stage(work_dir, 3, path);
-    let (segments, conflict_count) = parse_conflict_markers(&working_text);
+    let (mut segments, conflict_count) = parse_conflict_markers(&working_text);
+    attach_hunk_attribution(work_dir, path, &mut segments);
 
     Ok(ConflictFileDetail {
         path: path.to_string(),
@@ -479,7 +683,7 @@ end
         assert_eq!(segs.len(), 5);
         assert_eq!(segs[0], ConflictSegment::Common { lines: vec!["line 1".into()] });
         match &segs[1] {
-            ConflictSegment::Conflict { id, ours, base, theirs, ours_label, theirs_label } => {
+            ConflictSegment::Conflict { id, ours, base, theirs, ours_label, theirs_label, .. } => {
                 assert_eq!(*id, 0);
                 assert_eq!(ours, &["ours A", "ours B"]);
                 assert!(base.is_none());
@@ -498,5 +702,31 @@ end
             }
             _ => panic!("expected conflict"),
         }
+    }
+
+    #[test]
+    fn parses_blame_porcelain_and_picks_most_recent_commit() {
+        let sample = "\
+1111111111111111111111111111111111111111 1 1 1
+author Older Dev
+author-mail <older@example.com>
+author-time 1700000000
+author-tz +0000
+summary feat: older change
+\tconst a = 1;
+2222222222222222222222222222222222222222 2 2 1
+author Newer Dev
+author-mail <newer@example.com>
+author-time 1765883700
+author-tz -0300
+summary refactor: newer change
+\tconst b = 2;
+";
+        let info = parse_blame_porcelain(sample).expect("should parse blame");
+        assert_eq!(info.short_sha, "2222222");
+        assert_eq!(info.author_name, "Newer Dev");
+        assert_eq!(info.author_email, "newer@example.com");
+        assert_eq!(info.subject, "refactor: newer change");
+        assert_eq!(info.date, "2025-12-16T11:15:00Z");
     }
 }

@@ -142,6 +142,15 @@ export interface ConflictState {
   files: ConflictFileEntry[];
 }
 
+export interface ConflictCommitInfo {
+  sha: string;
+  short_sha: string;
+  author_name: string;
+  author_email: string;
+  date: string;
+  subject: string;
+}
+
 export type ConflictSegment =
   | { kind: "common"; lines: string[] }
   | {
@@ -152,6 +161,8 @@ export type ConflictSegment =
       theirs: string[];
       ours_label: string;
       theirs_label: string;
+      ours_commit?: ConflictCommitInfo | null;
+      theirs_commit?: ConflictCommitInfo | null;
     };
 
 export interface ConflictFileDetail {
